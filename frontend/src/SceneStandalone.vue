@@ -22,6 +22,7 @@ const route = ref<WorkspaceRoute>(resolved.route);
 const calibratedSubView = ref<CalibratedSubView>(resolved.calibratedSubView);
 const initialScene = ref(query.get("scene") || "");
 const initialView = ref(query.get("view") || undefined);
+const initialLighting = ref(query.get("lighting") || undefined);
 const requestedPanel = query.get("panel");
 const initialPanel = ref<"ground" | "orbit" | undefined>(
   requestedPanel === "ground" || requestedPanel === "orbit" ? requestedPanel : undefined,
@@ -40,6 +41,7 @@ function syncUrl(nextRoute: WorkspaceRoute, subView: CalibratedSubView): void {
   const url = new URL(location.href);
   url.searchParams.delete("mode");
   url.searchParams.delete("view3d");
+  url.searchParams.delete("lighting");
   if (nextRoute === "blender") {
     url.searchParams.delete("route");
     url.searchParams.delete("scene");
@@ -55,6 +57,7 @@ function syncUrl(nextRoute: WorkspaceRoute, subView: CalibratedSubView): void {
 }
 
 function setRoute(nextRoute: WorkspaceRoute, subView?: CalibratedSubView): void {
+  initialLighting.value = undefined;
   if (nextRoute !== "calibrated") {
     initialScene.value = "";
     initialPanel.value = undefined;
@@ -148,6 +151,7 @@ onMounted(() => {
     :initial-scene-code="initialScene"
     :initial-panel="initialPanel"
     :initial-view="initialView"
+    :initial-lighting="initialLighting"
     :downloads="downloads"
     standalone
     @close="setRoute('blender')"

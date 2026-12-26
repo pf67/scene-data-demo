@@ -50,12 +50,23 @@ export type SceneObjectState = {
   sort_order?: number | null;
 };
 
+export type WeatherKind = "clear" | "rain" | "snow";
+export type LightingPresetId = "day" | "sunset" | "overcast" | "rain" | "snow" | "night";
+
 export type SceneLightingState = {
   azimuth: number;
   elevation: number;
   intensity: number;
   ambient: number;
   temperature: number;
+  fog_density?: number;
+  cloud_cover?: number;
+  snow_cover?: number;
+  weather?: WeatherKind;
+  rain_intensity?: number;
+  wetness?: number;
+  night_mode?: boolean;
+  bloom_strength?: number;
 };
 
 export type SceneSessionState = {

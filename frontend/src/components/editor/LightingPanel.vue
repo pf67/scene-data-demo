@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import type { SceneLightingState } from "../../api/scene3d";
+import { computed } from "vue";
+import type { LightingPresetId, SceneLightingState, WeatherKind } from "../../api/scene3d";
 import type { LightingMode, WorkspaceRoute } from "../../types/workspace";
+import { LIGHTING_PRESETS, precipitationPatch, resolveAtmosphere } from "../../utils/atmosphere";
 
-defineProps<{
+const props = defineProps<{
   route: WorkspaceRoute;
   projectedPbr?: boolean;
   lighting: SceneLightingState;
@@ -10,20 +12,62 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
-  preset: [preset: "day" | "sunset" | "overcast"];
+  preset: [preset: LightingPresetId];
   updateLighting: [patch: Partial<SceneLightingState>];
   setLightingMode: [mode: LightingMode];
 }>();
+
+const fogDensity = computed(() => Math.min(1, Math.max(0, props.lighting.fog_density ?? 0.25)));
+const fogOff = computed(() => fogDensity.value <= 0.005);
+const weather = computed<WeatherKind>(() => props.lighting.weather ?? "clear");
+const rainIntensity = computed(() => Math.min(1, Math.max(0, props.lighting.rain_intensity ?? 0)));
+const wetness = computed(() => Math.min(1, Math.max(0, props.lighting.wetness ?? 0)));
+const nightMode = computed(() => Boolean(props.lighting.night_mode));
+const bloomStrength = computed(() => Math.min(1, Math.max(0, props.lighting.bloom_strength ?? 0)));
+const sky = computed(() => resolveAtmosphere(props.lighting));
+const presets: [LightingPresetId, string][] = [
+  ["day", "晴昼"], ["sunset", "日落"], ["overcast", "阴天"],
+  ["rain", "雨天湿地"], ["snow", "雪天积雪"], ["night", "夜景灯光"],
+];
+const selectedPreset = computed(() => presets.find(([id]) =>
+  Object.entries(LIGHTING_PRESETS[id]).every(([key, value]) =>
+    value === props.lighting[key as keyof SceneLightingState]))?.[0]);
 
 function onRange(key: keyof SceneLightingState, event: Event): void {
   const val = (event.target as HTMLInputElement).valueAsNumber;
   if (Number.isFinite(val)) emit("updateLighting", { [key]: val });
 }
+
+function toggleFog(): void {
+  emit("updateLighting", { fog_density: fogOff.value ? 0.25 : 0 });
+}
+
+function selectWeather(kind: WeatherKind): void {
+  emit("updateLighting", precipitationPatch(props.lighting, kind));
+}
+
+let daylight: Partial<SceneLightingState> | undefined;
+function selectPreset(id: LightingPresetId): void {
+  daylight = undefined;
+  emit("preset", id);
+}
+
+function toggleNightMode(): void {
+  const next = !nightMode.value;
+  const { azimuth, elevation, intensity, temperature, ambient, bloom_strength } = props.lighting;
+  if (next) daylight = { azimuth, elevation, intensity, temperature, ambient, bloom_strength };
+  const target = next ? LIGHTING_PRESETS.night : (daylight ?? LIGHTING_PRESETS.day);
+  emit("updateLighting", {
+    night_mode: next, azimuth: target.azimuth, elevation: target.elevation, intensity: target.intensity,
+    temperature: target.temperature, ambient: target.ambient, bloom_strength: target.bloom_strength ?? 0,
+  });
+  if (!next) daylight = undefined;
+}
 </script>
 
 <template>
   <section class="light-block">
-    <h3 class="mono">实时重光照</h3>
+    <h3 class="mono">光照与天气</h3>
     <p class="hint">
       {{
         projectedPbr && lightingMode === "match_object"
@@ -32,14 +76,14 @@ function onRange(key: keyof SceneLightingState, event: Event): void {
           ? "当前保留参考照片原光影，太阳方向仅作用于新放入的装备。"
           : route === "3dgs" && lightingMode === "splat_hybrid"
             ? "3DGS 高斯背景保持原采光，放置装备按太阳方向投射实时阴影。"
-            : "物理太阳、天光 IBL 与地面接触阴影随以下参数实时联调。"
+            : "云量影响直射光、阴影和天空反射。停雨雪后可保留湿地和积雪。"
       }}
     </p>
 
-    <div class="mode-row">
-      <button type="button" @click="emit('preset', 'day')">晴昼</button>
-      <button type="button" @click="emit('preset', 'sunset')">日落</button>
-      <button type="button" @click="emit('preset', 'overcast')">阴天</button>
+    <div class="mode-row" role="group" aria-label="光照与天气预设">
+      <button v-for="[id, label] in presets" :key="id" type="button"
+        :class="{ active: selectedPreset === id }" :aria-pressed="selectedPreset === id"
+        @click="selectPreset(id)">{{ label }}</button>
     </div>
 
     <div v-if="route === 'calibrated' || projectedPbr" class="mode-row two" role="group" aria-label="照片光照策略">
@@ -61,29 +105,86 @@ function onRange(key: keyof SceneLightingState, event: Event): void {
 
     <div class="sliders">
       <label class="slider-row">
-        <span>太阳方位</span>
+        <span>{{ nightMode ? "月光方位" : "太阳方位" }}</span>
         <input :value="lighting.azimuth" type="range" min="0" max="360" @input="onRange('azimuth', $event)" />
         <em class="mono">{{ lighting.azimuth }}°</em>
       </label>
       <label class="slider-row">
-        <span>太阳高度</span>
+        <span>{{ nightMode ? "月光高度" : "太阳高度" }}</span>
         <input :value="lighting.elevation" type="range" min="5" max="85" @input="onRange('elevation', $event)" />
         <em class="mono">{{ lighting.elevation }}°</em>
       </label>
       <label class="slider-row">
         <span>光照强度</span>
-        <input :value="lighting.intensity" type="range" min="0.2" max="6" step="0.1" @input="onRange('intensity', $event)" />
-        <em class="mono">{{ lighting.intensity.toFixed(1) }}</em>
+        <input :value="lighting.intensity" type="range" min="0" max="6" step="0.05" @input="onRange('intensity', $event)" />
+        <em class="mono">{{ lighting.intensity.toFixed(2) }}</em>
       </label>
       <label class="slider-row">
         <span>环境补光</span>
-        <input :value="lighting.ambient" type="range" min="0" max="1.5" step="0.05" @input="onRange('ambient', $event)" />
+        <input :value="lighting.ambient" type="range" min="0" max="1.5" step="0.01" @input="onRange('ambient', $event)" />
         <em class="mono">{{ lighting.ambient.toFixed(2) }}</em>
       </label>
       <label class="slider-row">
-        <span>太阳色温</span>
-        <input :value="lighting.temperature" type="range" min="2800" max="9000" step="100" @input="onRange('temperature', $event)" />
+        <span>{{ nightMode ? "月光色温" : "太阳色温" }}</span>
+        <input :value="lighting.temperature" type="range" min="2800" max="9000" step="50" @input="onRange('temperature', $event)" />
         <em class="mono">{{ lighting.temperature }}K</em>
+      </label>
+      <label class="slider-row">
+        <span>云量</span>
+        <input :value="sky.cover" type="range" min="0" max="1" step="0.01" @input="onRange('cloud_cover', $event)" />
+        <em class="mono">{{ Math.round(sky.cover * 100) }}%</em>
+      </label>
+      <label class="slider-row">
+        <span>雾浓度</span>
+        <input :value="fogDensity" type="range" min="0" max="1" step="0.01" @input="onRange('fog_density', $event)" />
+        <em class="mono">{{ fogOff ? "关闭" : `${Math.round(fogDensity * 100)}%` }}</em>
+      </label>
+    </div>
+
+    <div class="mode-row two">
+      <button type="button" :class="{ active: fogOff }" @click="toggleFog">
+        {{ fogOff ? "已关闭雾效（点击恢复）" : "关闭雾效" }}
+      </button>
+      <button type="button" :disabled="fogOff" @click="emit('updateLighting', { fog_density: 0.25 })">
+        默认自适应
+      </button>
+    </div>
+
+    <div class="weather-divider" />
+    <h3 class="mono">降水与地表</h3>
+
+    <div class="mode-row" role="group" aria-label="降水天气">
+      <button type="button" :class="{ active: weather === 'clear' }" @click="selectWeather('clear')">无降水</button>
+      <button type="button" :class="{ active: weather === 'rain' }" @click="selectWeather('rain')">降雨</button>
+      <button type="button" :class="{ active: weather === 'snow' }" @click="selectWeather('snow')">降雪</button>
+    </div>
+
+    <div class="mode-row one">
+      <button type="button" :class="{ active: nightMode }" @click="toggleNightMode">
+        {{ nightMode ? "切回日间" : "切到夜间" }}
+      </button>
+    </div>
+
+    <div class="sliders">
+      <label class="slider-row">
+        <span>雨雪强度</span>
+        <input :value="rainIntensity" type="range" min="0" max="1" step="0.01" :disabled="weather === 'clear'" @input="onRange('rain_intensity', $event)" />
+        <em class="mono">{{ Math.round(rainIntensity * 100) }}%</em>
+      </label>
+      <label class="slider-row">
+        <span>路面湿润</span>
+        <input :value="wetness" type="range" min="0" max="1" step="0.01" @input="onRange('wetness', $event)" />
+        <em class="mono">{{ Math.round(wetness * 100) }}%</em>
+      </label>
+      <label class="slider-row">
+        <span>积雪覆盖</span>
+        <input :value="sky.snowCover" type="range" min="0" max="1" step="0.01" @input="onRange('snow_cover', $event)" />
+        <em class="mono">{{ Math.round(sky.snowCover * 100) }}%</em>
+      </label>
+      <label class="slider-row">
+        <span>高光辉光</span>
+        <input :value="bloomStrength" type="range" min="0" max="1" step="0.01" @input="onRange('bloom_strength', $event)" />
+        <em class="mono">{{ Math.round(bloomStrength * 100) }}%</em>
       </label>
     </div>
   </section>
@@ -117,6 +218,15 @@ function onRange(key: keyof SceneLightingState, event: Event): void {
 
 .mode-row.two {
   grid-template-columns: repeat(2, 1fr);
+}
+
+.mode-row.one {
+  grid-template-columns: 1fr;
+}
+
+.weather-divider {
+  border-top: 1px solid var(--line);
+  margin-top: 2px;
 }
 
 .mode-row button {

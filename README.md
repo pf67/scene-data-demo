@@ -46,11 +46,20 @@ flowchart LR
 
 </details>
 
-### 3. 同视角多光照条件与太阳阴影实时构建对比
+### 3. 在同一机位检查光照与天气
 
-同一机位与装备布设条件下，可毫秒级联动切换物理太阳方位、高度角、直射强度、环境补光与色温参数，批量派生不同时段与气象光影样本：
+工作台支持晴昼、日落、阴天、雨天、雪天和夜景。固定相机和物体位置后，可以调整太阳方位、高度、强度、色温和环境补光，也能分别控制云量、降水、地表湿润度和积雪。[光照与天气优化复盘](docs/LIGHTING_WEATHER.md)包含新旧画面对比、亮度数据和复查步骤。
+
+| 村庄街道 · 雨夜 | 同一机位 · 雪天 |
+| --- | --- |
+| ![雨夜路灯和水洼倒影](docs/images/lighting/street-rain-night.png) | ![积雪落在路肩和车顶，车道留下轮迹](docs/images/lighting/street-snow.png) |
+
+<details>
+<summary>查看早期的晴昼、日落和阴天对比</summary>
 
 ![同视角晴昼日落阴天三态光照对比](docs/images/showcase/multilighting_compare.jpg)
+
+</details>
 
 ### 4. AI 实景风格重绘工作台与合成数据输出
 

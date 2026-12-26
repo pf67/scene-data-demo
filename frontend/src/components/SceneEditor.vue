@@ -13,10 +13,10 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
+import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { readPhotoProjectors } from "../photoProjectors";
@@ -31,6 +31,7 @@ import {
   runSceneBatch,
   saveSceneSession,
   type Asset3D,
+  type LightingPresetId,
   type SceneFrame,
   type SceneLightingState,
   type SceneMeshInfo,
@@ -39,6 +40,14 @@ import {
   type SceneSessionState,
   type SceneSessionSummary,
 } from "../api/scene3d";
+import { LIGHTING_PRESETS, fogRange, lightingFromLink, resolveAtmosphere, withWeatherDefaults } from "../utils/atmosphere";
+import { createWeatherNoise, createWeatherSky } from "../utils/weatherSky";
+import { createWeatherParticleSystem } from "../utils/weatherEffects";
+import { createWeatherField } from "../utils/weatherField";
+import { createWeatherSurfaces } from "../utils/weatherSurfaces";
+import { createWetReflection } from "../utils/wetReflection";
+import { createStreetLighting } from "../utils/streetLighting";
+import { rememberWeather, restoreWeather } from "../utils/weatherSession";
 import type { BuildResult, OrbitCamera } from "../api/builder";
 import {
   classifySceneMeshes,
@@ -71,6 +80,7 @@ const props = withDefaults(
     initialSceneCode?: string;
     initialPanel?: "ground" | "orbit";
     initialView?: string;
+    initialLighting?: string;
     downloads?: Array<{ task_id: string; frames: number; url: string }>;
   }>(),
   { visible: false, standalone: false, route: "blender", downloads: () => [] },
@@ -124,13 +134,8 @@ const splatLoading = ref(false);
 const splatError = ref("");
 const loadedMeta = ref<LoadedSceneMeta>({});
 
-const lighting = reactive<SceneLightingState>({
-  azimuth: 52,
-  elevation: 26,
-  intensity: 4.3,
-  ambient: 0.06,
-  temperature: 5300,
-});
+const lighting = reactive<SceneLightingState>({ ...LIGHTING_PRESETS.day });
+let atmosphere = resolveAtmosphere(lighting);
 const lightingMode = ref<LightingMode>("relight_all");
 const clickPlaceMode = ref(false);
 const groundAlign = ref(true);
@@ -209,16 +214,24 @@ let animationHandle = 0;
 let itemSeq = 0;
 let gridHelper: THREE.GridHelper | null = null;
 let hemisphere: THREE.HemisphereLight | null = null;
-let skyDome: Sky | null = null;
+const weatherClock = { value: 0 };
+let skyDome: THREE.Mesh<THREE.BoxGeometry, THREE.ShaderMaterial> | null = null;
+let weatherSky: ReturnType<typeof createWeatherSky> | null = null;
+let weatherField: ReturnType<typeof createWeatherField> | null = null;
+const streetAvailable = ref(false);
+let weatherSurfaces: ReturnType<typeof createWeatherSurfaces> | null = null;
+let weatherNoise: THREE.DataTexture | null = null;
+let wetReflection: ReturnType<typeof createWetReflection> | null = null;
+let streetLighting: ReturnType<typeof createStreetLighting> | null = null;
 let pmremGenerator: THREE.PMREMGenerator | null = null;
-let envRenderTarget: THREE.WebGLRenderTarget | null = null;
-let lastEnvKey = "";
 let composer: EffectComposer | null = null;
 let composerTarget: THREE.WebGLRenderTarget | null = null;
 let renderPass: RenderPass | null = null;
 let gtaoPass: GTAOPass | null = null;
+let bloomPass: UnrealBloomPass | null = null;
 let outputPass: OutputPass | null = null;
 let photoGradePass: ShaderPass | null = null;
+let weatherParticles: ReturnType<typeof createWeatherParticleSystem> | null = null;
 
 class SceneGTAOPass extends GTAOPass {
   render(
@@ -254,11 +267,11 @@ const PHOTO_GRADE_SHADER = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uResolution: { value: new THREE.Vector2(1600, 950) },
-    uSharpness: { value: 0.25 },
-    uWarmth: { value: 0.026 },
-    uContrast: { value: 1.12 },
-    uSaturation: { value: 1.07 },
-    uVignette: { value: 0.08 },
+    uSharpness: { value: 0.12 },
+    uWarmth: { value: 0 },
+    uContrast: { value: 1.045 },
+    uSaturation: { value: 1.025 },
+    uVignette: { value: 0.035 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -294,10 +307,8 @@ const PHOTO_GRADE_SHADER = {
         c = clamp(c + highFreq * (uSharpness * (0.5 + 0.5 * clarityWeight)), 0.0, 1.0);
       }
 
-      c = clamp(c * vec3(1.038, 1.002, 0.948), 0.0, 1.0);
-      float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
       c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
-      luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
       c = mix(vec3(luma), c, uSaturation);
 
       vec3 splitTint = mix(vec3(-0.004, 0.0, 0.008), vec3(uWarmth, uWarmth * 0.45, -uWarmth * 0.55), smoothstep(0.18, 0.88, luma));
@@ -319,8 +330,21 @@ function usePostProcessing(): boolean {
     !(lightingMode.value === "splat_hybrid" && sceneSplat && hasSplat.value);
 }
 
+function invalidateLightingCache(reflection = true): void {
+  if (sun) sun.shadow.needsUpdate = true;
+  streetLighting?.invalidate();
+  if (reflection) wetReflection?.invalidate();
+}
+
 function renderFrame(activeCam: THREE.PerspectiveCamera): void {
   if (!scene || !renderer) return;
+  applyFog(activeCam);
+  const moving = !!gizmo?.dragging || exporting.value;
+  if (moving) invalidateLightingCache();
+  const flatRoad = !!loadedMeta.value.modeledObjects || !!ground;
+  wetReflection?.render(renderer, scene, activeCam,
+    flatRoad && usePostProcessing() ? atmosphere.wet : 0,
+    [gizmoHelper, gridHelper, weatherParticles?.group], moving, weatherClock.value);
   if (!usePostProcessing() || !composer) {
     renderer.render(scene, activeCam);
     return;
@@ -394,22 +418,17 @@ const photoMaterials = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]
 const pointerStart = new THREE.Vector2();
 let shadowRadius = 120;
 
-function kelvinToHex(kelvin: number): number {
-  const t = Math.min(40000, Math.max(1000, kelvin)) / 100;
-  let r: number;
-  let g: number;
-  let b: number;
-  if (t <= 66) {
-    r = 255;
-    g = 99.4708 * Math.log(t) - 161.1196;
-    b = t <= 19 ? 0 : 138.5177 * Math.log(t - 10) - 305.0448;
-  } else {
-    r = 329.6987 * Math.pow(t - 60, -0.1332);
-    g = 288.1222 * Math.pow(t - 60, -0.0755);
-    b = 255;
+function applyFog(activeCam = camera): void {
+  if (!scene) return;
+  const range = fogRange(atmosphere.density, activeCam?.position.y ?? 0);
+  if (!range) {
+    scene.fog = null;
+    return;
   }
-  const clamp = (value: number) => Math.min(255, Math.max(0, Math.round(value)));
-  return (clamp(r) << 16) | (clamp(g) << 8) | clamp(b);
+  if (!(scene.fog instanceof THREE.Fog)) scene.fog = new THREE.Fog(0xffffff);
+  scene.fog.color.copy(atmosphere.haze);
+  scene.fog.near = range.near;
+  scene.fog.far = range.far;
 }
 
 function shouldCastSceneShadow(name: string): boolean {
@@ -424,108 +443,55 @@ function shouldCastSceneShadow(name: string): boolean {
   );
 }
 
-function updateSkyAndEnvironment(): void {
-  if (!scene || !renderer) return;
-  const azRad = (lighting.azimuth * Math.PI) / 180;
-  const elRad = (lighting.elevation * Math.PI) / 180;
-  const sunVec = new THREE.Vector3(
-    Math.cos(elRad) * Math.cos(azRad),
-    Math.sin(elRad),
-    Math.cos(elRad) * Math.sin(azRad),
-  ).normalize();
-
-  const horizonHex = lighting.elevation < 28 ? 0xd9cdb8 : lighting.intensity < 1.2 ? 0xb8c1c6 : 0xcbd1cf;
-  scene.background = new THREE.Color(horizonHex);
-  if (scene.fog instanceof THREE.Fog) scene.fog.color.setHex(horizonHex);
-
-  const configureSkyUniforms = (targetSky: Sky, showDisc: number) => {
-    const u = targetSky.material.uniforms;
-    if (u.turbidity) u.turbidity.value = lighting.intensity < 1.2 ? 8.5 : lighting.elevation < 28 ? 7.2 : 4.8;
-    if (u.rayleigh) u.rayleigh.value = lighting.elevation < 28 ? 1.95 : 1.35;
-    if (u.mieCoefficient) u.mieCoefficient.value = 0.006;
-    if (u.mieDirectionalG) u.mieDirectionalG.value = 0.84;
-    if (u.cloudCoverage) u.cloudCoverage.value = 0.28;
-    if (u.cloudDensity) u.cloudDensity.value = 0.28;
-    if (u.showSunDisc) u.showSunDisc.value = showDisc;
-    if (u.sunPosition) (u.sunPosition.value as THREE.Vector3).copy(sunVec).multiplyScalar(1000);
-  };
-
-  if (skyDome) {
-    skyDome.visible = lightingMode.value !== "splat_hybrid" || !hasSplat.value;
-    configureSkyUniforms(skyDome, 0);
-  }
-
-  if (pmremGenerator) {
-    const envKey = `${Math.round(lighting.azimuth / 5)}_${Math.round(lighting.elevation / 5)}_${Math.round(lighting.temperature / 300)}_${Math.round(lighting.intensity * 2)}_${lighting.intensity < 1.2 ? 1 : 0}`;
-    if (envKey !== lastEnvKey) {
-      lastEnvKey = envKey;
-      const envScene = new THREE.Scene();
-      const envSky = new Sky();
-      envSky.scale.setScalar(120);
-      configureSkyUniforms(envSky, 1);
-      envScene.add(envSky);
-
-      const earthGeo = new THREE.CircleGeometry(100, 24);
-      earthGeo.rotateX(-Math.PI / 2);
-      const earthMat = new THREE.MeshBasicMaterial({ color: 0x2b251e, side: THREE.DoubleSide });
-      const earthDisc = new THREE.Mesh(earthGeo, earthMat);
-      earthDisc.position.y = -0.5;
-      envScene.add(earthDisc);
-
-      const hdrBoost = lighting.intensity < 1.3 ? 1.8 : 12.0 * (lighting.intensity / 4.0);
-      const sunDiscGeo = new THREE.SphereGeometry(7.5, 16, 12);
-      const sunDiscMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(kelvinToHex(lighting.temperature)).multiplyScalar(hdrBoost),
-      });
-      const sunDiscMesh = new THREE.Mesh(sunDiscGeo, sunDiscMat);
-      sunDiscMesh.position.copy(sunVec).multiplyScalar(92);
-      envScene.add(sunDiscMesh);
-
-      envRenderTarget?.dispose();
-      envRenderTarget = pmremGenerator.fromScene(envScene, 0.012);
-      scene.environment = envRenderTarget.texture;
-
-      sunDiscGeo.dispose();
-      sunDiscMat.dispose();
-      envSky.geometry.dispose();
-      envSky.material.dispose();
-      earthGeo.dispose();
-      earthMat.dispose();
-    }
-    scene.environmentIntensity =
-      lightingMode.value === "match_object" && !loadedMeta.value.projectedPbr
-        ? 0.14
-        : lighting.intensity < 1.3
-          ? 0.55
-          : loadedMeta.value.modeledObjects ? 0.26 : loadedMeta.value.projectedPbr ? 0.19 : 0.92;
-  }
-}
-
 function applyLighting(): void {
-  if (!sun || !ambientLight) return;
-  const azimuth = (lighting.azimuth * Math.PI) / 180;
-  const elevation = (lighting.elevation * Math.PI) / 180;
-  const radius = shadowRadius * 2.5;
-  sun.position.set(
-    sun.target.position.x + radius * Math.cos(elevation) * Math.cos(azimuth),
-    sun.target.position.y + radius * Math.sin(elevation),
-    sun.target.position.z + radius * Math.cos(elevation) * Math.sin(azimuth),
-  );
-  sun.intensity = lighting.intensity;
-  sun.color.setHex(kelvinToHex(lighting.temperature));
+  if (!sun || !ambientLight || !scene) return;
+  atmosphere = resolveAtmosphere(lighting);
+  const { night: isNight, dusk: duskFactor } = atmosphere;
   const splatMode = lightingMode.value === "splat_hybrid" && !!sceneSplat && hasSplat.value;
-  if (sceneSplat) sceneSplat.visible = splatMode;
-  if (renderer) {
-    renderer.toneMapping = THREE.AgXToneMapping;
-    renderer.toneMappingExposure = splatMode ? 1.08 : 0.94;
-  }
-  updateSkyAndEnvironment();
   const matchObject = lightingMode.value === "match_object";
   const envUnlit = matchObject && !loadedMeta.value.projectedPbr;
-  if (gtaoPass) gtaoPass.enabled = usePostProcessing();
-  if (photoGradePass) photoGradePass.enabled = usePostProcessing();
-  ambientLight.intensity = lighting.ambient;
-  if (hemisphere) hemisphere.intensity = Math.max(0.06, lighting.ambient * 0.85);
+  if (sceneSplat) sceneSplat.visible = splatMode;
+  sun.position.copy(sun.target.position).addScaledVector(atmosphere.direction, shadowRadius * 2.5);
+  sun.intensity = atmosphere.direct;
+  sun.color.copy(atmosphere.sun);
+  sun.shadow.radius = atmosphere.shadowRadius;
+  sun.shadow.intensity = atmosphere.shadowStrength;
+  invalidateLightingCache();
+  ambientLight.intensity = atmosphere.ambient;
+  if (hemisphere) {
+    hemisphere.color.copy(atmosphere.skyFill);
+    hemisphere.groundColor.copy(atmosphere.bounce);
+    hemisphere.intensity = atmosphere.hemi;
+  }
+  if (renderer) {
+    renderer.toneMapping = THREE.AgXToneMapping;
+    renderer.toneMappingExposure = splatMode ? 1.08 : atmosphere.exposure;
+  }
+  if (skyDome) skyDome.visible = !splatMode;
+  if (weatherSky && pmremGenerator) scene.environment = weatherSky.update(atmosphere, pmremGenerator);
+  scene.environmentIntensity = envUnlit ? .14 : atmosphere.environment;
+  scene.background = atmosphere.haze;
+  applyFog();
+  if (gtaoPass) {
+    gtaoPass.enabled = usePostProcessing();
+    gtaoPass.blendIntensity = isNight ? .49 : .68 + .1 * atmosphere.cover;
+  }
+  if (bloomPass) {
+    const bloom = THREE.MathUtils.clamp(lighting.bloom_strength ?? 0, 0, 1);
+    bloomPass.enabled = usePostProcessing() && bloom > .005;
+    bloomPass.strength = bloom * (isNight ? .76 : .36);
+    bloomPass.threshold = isNight ? .65 : 1.35;
+    bloomPass.radius = isNight ? .22 : .16;
+  }
+  if (photoGradePass) {
+    photoGradePass.enabled = usePostProcessing();
+    photoGradePass.uniforms.uWarmth.value = isNight ? -.004 : duskFactor * .012;
+    photoGradePass.uniforms.uContrast.value = isNight ? 1.005 : 1.052;
+    photoGradePass.uniforms.uSaturation.value = isNight ? .95 : 1.045 - .065 * atmosphere.cover;
+  }
+  weatherField?.rebuild(sceneBase);
+  streetAvailable.value = !!weatherField?.street;
+  if (weatherField) streetLighting?.set(weatherField.mounts, !splatMode && !matchObject, isNight, duskFactor);
   if (sceneBase) {
     const originalColors = sceneBase.userData.global_surface === true || !!photoProjectors;
     sceneBase.traverse((child) => {
@@ -583,20 +549,20 @@ function applyLighting(): void {
       mesh.receiveShadow = true;
     });
   }
+  weatherSurfaces?.set(atmosphere, !splatMode && !matchObject);
+  if (!splatMode && !matchObject) {
+    weatherSurfaces?.attach(sceneBase);
+    weatherSurfaces?.attach(ground);
+    for (const item of placed.value) weatherSurfaces?.attach(item.object3d, item.kind === "equipment");
+  }
+  weatherParticles?.set(lighting.weather ?? "clear", lighting.rain_intensity ?? 0, isNight);
 }
 
-function lightingPreset(preset: "day" | "sunset" | "overcast"): void {
-  if (currentRoute.value === "blender" || currentRoute.value === "sandbox") {
+function lightingPreset(preset: LightingPresetId): void {
+  if (currentRoute.value !== "3dgs") {
     lightingMode.value = "relight_all";
   }
-  Object.assign(
-    lighting,
-    preset === "day"
-      ? { azimuth: 52, elevation: 26, intensity: 4.3, ambient: 0.06, temperature: 5300 }
-      : preset === "sunset"
-        ? { azimuth: 245, elevation: 14, intensity: 4.0, ambient: 0.05, temperature: 3200 }
-        : { azimuth: 130, elevation: 62, intensity: 1.0, ambient: 0.42, temperature: 7000 },
-  );
+  Object.assign(lighting, LIGHTING_PRESETS[preset]);
 }
 
 function syncGizmoVisibility(): void {
@@ -880,16 +846,7 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
         ? Math.max(650, 8 * radius, 2 * distance, (2 * radius) / (Math.tan(halfFov) * Math.min(1, camera.aspect)))
         : 650;
       camera.far = Math.max(2400, orbit.maxDistance * 2, orbit.maxDistance + size.length());
-      if (scene.fog instanceof THREE.Fog) {
-        if (loadedMeta.value.modeledObjects) {
-          // Keep the buildings clear and soften the inferred outskirts at survey altitude.
-          scene.fog.near = Math.max(45, distance * 0.91);
-          scene.fog.far = scene.fog.near + 625;
-        } else {
-          scene.fog.near = radius ? Math.max(175, 3 * radius) : 175;
-          scene.fog.far = radius ? Math.max(620, orbit.maxDistance + 2.5 * radius) : 620;
-        }
-      }
+      applyFog();
     }
     if (gridHelper) gridHelper.visible = false;
 
@@ -960,10 +917,7 @@ function resetFlatGround(): void {
   lightingMode.value = "relight_all";
   sceneReady.value = true;
   sceneCamera = null;
-  if (scene?.fog instanceof THREE.Fog) {
-    scene.fog.near = 260;
-    scene.fog.far = 680;
-  }
+  applyFog();
   if (gridHelper) gridHelper.visible = true;
   applyLighting();
   cameraView("photo");
@@ -996,7 +950,7 @@ function showOrbitCamera(pose: OrbitCamera): void {
   orbit.update();
 }
 
-function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus"): void {
+function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus" | "street"): void {
   if (!camera || !orbit) return;
   stopCameraMotion();
   orbitCalibration = undefined;
@@ -1010,6 +964,10 @@ function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus")
   if (view === "photo") {
     camera.position.fromArray(sceneCamera?.position || [25, 25, 30]);
     camera.fov = sceneCamera?.fov || 45;
+  } else if (view === "street" && weatherField?.street) {
+    target.copy(weatherField.street.target);
+    camera.position.copy(weatherField.street.eye);
+    camera.fov = 49;
   } else if ((view === "left" || view === "right") && sceneCamera) {
     const offset = new THREE.Vector3().fromArray(sceneCamera.position).sub(target);
     if (Math.hypot(offset.x, offset.z) < 1) offset.set(0, .55, 1).setLength(Math.max(20, offset.length()));
@@ -1117,17 +1075,21 @@ function captureRedrawBundle(): RedrawCaptureBundle | null {
       const prevVis = equipmentItems.map((item) => item.object3d.visible);
       try {
         for (const item of equipmentItems) item.object3d.visible = false;
+        wetReflection?.invalidate();
         renderFrame(camera);
         environment = renderer.domElement.toDataURL("image/png");
       } finally {
         equipmentItems.forEach((item, index) => {
           item.object3d.visible = prevVis[index] ?? true;
         });
+        wetReflection?.invalidate();
       }
 
       const prevBg = scene.background;
       const prevFog = scene.fog;
       const prevSky = skyDome?.visible ?? false;
+      const prevParticles = weatherParticles?.group.visible ?? false;
+      const prevLamps = streetLighting?.group.visible ?? false;
       const prevGrid = gridHelper?.visible ?? false;
       const prevSplat = sceneSplat?.visible ?? false;
       const prevTone = renderer.toneMapping;
@@ -1165,6 +1127,8 @@ function captureRedrawBundle(): RedrawCaptureBundle | null {
         scene.background = new THREE.Color(0x000000);
         scene.fog = null;
         if (skyDome) skyDome.visible = false;
+        if (weatherParticles) weatherParticles.group.visible = false;
+        if (streetLighting) streetLighting.group.visible = false;
         if (gridHelper) gridHelper.visible = false;
         if (sceneSplat) sceneSplat.visible = false;
         renderer.toneMapping = THREE.NoToneMapping;
@@ -1181,6 +1145,8 @@ function captureRedrawBundle(): RedrawCaptureBundle | null {
         scene.background = prevBg;
         scene.fog = prevFog;
         if (skyDome) skyDome.visible = prevSky;
+        if (weatherParticles) weatherParticles.group.visible = prevParticles;
+        if (streetLighting) streetLighting.group.visible = prevLamps;
         if (gridHelper) gridHelper.visible = prevGrid;
         if (sceneSplat) sceneSplat.visible = prevSplat;
         renderer.toneMapping = prevTone;
@@ -1282,10 +1248,13 @@ function fitShadowCamera(): void {
   if (bounds.isEmpty()) return;
   const center = bounds.getCenter(new THREE.Vector3());
   const size = bounds.getSize(new THREE.Vector3());
-  const radius = Math.max(size.x, size.y, size.z, 30) * 0.52 + 6;
+  const radius = Math.max(Math.hypot(size.x, size.z), size.y, 30) * .51 + 4;
   shadowRadius = radius;
   sun.target.position.copy(center);
   sun.target.updateMatrixWorld();
+  const texel = (2 * radius) / sun.shadow.mapSize.x;
+  sun.shadow.normalBias = THREE.MathUtils.clamp(texel * .38, .007, .055);
+  sun.shadow.bias = -.28 / sun.shadow.mapSize.x;
   const shadowCam = sun.shadow.camera as THREE.OrthographicCamera;
   shadowCam.left = -radius;
   shadowCam.right = radius;
@@ -1530,6 +1499,7 @@ function snapSelected(): void {
   const hits = ray.intersectObjects([sceneBase, ground].filter(Boolean) as THREE.Object3D[], true);
   const hit = hits.find((h) => (h.face?.normal.clone().transformDirection(h.object.matrixWorld).y || 0) > 0.45);
   if (hit) obj.position.y = hit.point.y;
+  invalidateLightingCache();
   syncInspector();
 }
 
@@ -1688,7 +1658,7 @@ function initThree(): void {
   renderer.setPixelRatio(pixelRatio);
   renderer.setSize(width, height, false);
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.AgXToneMapping;
   renderer.toneMappingExposure = 0.94;
@@ -1697,15 +1667,16 @@ function initThree(): void {
   renderer.domElement.addEventListener("pointerdown", onCanvasPointerDown);
   renderer.domElement.addEventListener("pointerup", onCanvasPointerUp);
 
-  skyDome = markRaw(new Sky());
-  skyDome.scale.setScalar(2600);
-  skyDome.frustumCulled = false;
-  skyDome.name = "atmosphere_sky";
+  weatherClock.value = 0;
+  weatherNoise = createWeatherNoise();
+  weatherSky = createWeatherSky(weatherNoise, weatherClock);
+  skyDome = weatherSky.dome;
+  weatherField = createWeatherField();
+  wetReflection = createWetReflection();
+  weatherSurfaces = createWeatherSurfaces(weatherNoise, weatherClock, weatherField, wetReflection);
   scene.add(skyDome);
 
   pmremGenerator = markRaw(new THREE.PMREMGenerator(renderer));
-  pmremGenerator.compileEquirectangularShader();
-  lastEnvKey = "";
 
   // Note: SparkRenderer is instantiated lazily only when route === '3dgs' so default Blender PBR triggers zero WASM.
   shadowCatcherMat = markRaw(
@@ -1727,7 +1698,12 @@ function initThree(): void {
 
   sun = markRaw(new THREE.DirectionalLight(0xffffff, lighting.intensity));
   sun.castShadow = true;
-  sun.shadow.mapSize.set(4096, 4096);
+  const mapSize = Math.min(4096, renderer.capabilities.maxTextureSize);
+  sun.shadow.mapSize.set(mapSize, mapSize);
+  // Static shadows do not depend on the camera. Avoid rebuilding the same
+  // large depth map for each post-processing and wet-road reflection pass.
+  sun.shadow.autoUpdate = false;
+  sun.shadow.needsUpdate = true;
   sun.shadow.bias = -0.00012;
   sun.shadow.normalBias = 0.012;
   sun.shadow.radius = 1.25;
@@ -1754,15 +1730,22 @@ function initThree(): void {
   composer.addPass(renderPass);
   gtaoPass = markRaw(new SceneGTAOPass(scene, camera, width, height));
   gtaoPass.output = GTAOPass.OUTPUT.Default;
-  gtaoPass.blendIntensity = 0.78;
-  gtaoPass.updateGtaoMaterial({ radius: 2.1, distanceExponent: 1.35, thickness: 2.0, scale: 1.25, samples: 12 });
+  gtaoPass.updateGtaoMaterial({ radius: 1.7, distanceExponent: 1.25, thickness: 1.25, scale: 1.1, samples: 12 });
   gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2.5, normalPhi: 3.5, radius: 6, samples: 12 });
   composer.addPass(gtaoPass);
+  bloomPass = markRaw(new UnrealBloomPass(new THREE.Vector2(width, height), 0, 0.45, 0.82));
+  bloomPass.enabled = false;
+  composer.addPass(bloomPass);
   outputPass = markRaw(new OutputPass());
   composer.addPass(outputPass);
   photoGradePass = markRaw(new ShaderPass(PHOTO_GRADE_SHADER));
   composer.addPass(photoGradePass);
   composer.setSize(width, height);
+
+  weatherParticles = createWeatherParticleSystem(weatherField, weatherClock);
+  scene.add(weatherParticles.group);
+  streetLighting = createStreetLighting();
+  scene.add(streetLighting.group);
 
   buildGround();
   applyLighting();
@@ -1815,13 +1798,15 @@ function initThree(): void {
   const tick = () => {
     animationHandle = requestAnimationFrame(tick);
     const now = performance.now();
-    const dt = Math.min(0.05, Math.max(0.001, (now - lastTickTime) / 1000));
+    const elapsed = THREE.MathUtils.clamp((now - lastTickTime) / 1000, 0, .25);
+    const dt = Math.min(.05, elapsed);
     lastTickTime = now;
     if (orbit) {
       orbit.autoRotate = autoOrbit.value;
       if (!exporting.value) orbit.update(dt);
     }
     if (!exporting.value && scene && camera) {
+      weatherClock.value += elapsed;
       photoProjectors?.update(camera.position);
       renderFrame(camera);
     }
@@ -1843,6 +1828,12 @@ function teardownThree(): void {
   orbit?.dispose();
   if (gizmoHelper && scene) scene.remove(gizmoHelper);
   gizmoHelper = null;
+  if (streetLighting && scene) scene.remove(streetLighting.group);
+  streetLighting?.dispose();
+  streetLighting = null;
+  if (weatherParticles && scene) scene.remove(weatherParticles.group);
+  if (skyDome && scene) scene.remove(skyDome);
+  sun?.shadow.dispose();
   if (sparkRenderer && scene) scene.remove(sparkRenderer);
   sparkRenderer?.dispose?.();
   sparkRenderer = null;
@@ -1855,23 +1846,30 @@ function teardownThree(): void {
   }
   shadowCatcherMat?.dispose();
   shadowCatcherMat = null;
-  if (skyDome && scene) scene.remove(skyDome);
-  skyDome?.geometry.dispose();
-  skyDome?.material.dispose();
+  weatherSky?.dispose();
+  weatherSky = null;
   skyDome = null;
-  envRenderTarget?.dispose();
-  envRenderTarget = null;
+  weatherField?.dispose();
+  weatherField = null;
+  weatherNoise?.dispose();
+  weatherNoise = null;
+  weatherSurfaces = null;
+  wetReflection?.dispose();
+  wetReflection = null;
   pmremGenerator?.dispose();
   pmremGenerator = null;
-  lastEnvKey = "";
   gtaoPass?.dispose();
   gtaoPass = null;
+  bloomPass?.dispose();
+  bloomPass = null;
   renderPass?.dispose();
   renderPass = null;
   outputPass?.dispose();
   outputPass = null;
   photoGradePass?.dispose();
   photoGradePass = null;
+  weatherParticles?.dispose();
+  weatherParticles = null;
   composer?.dispose();
   composer = null;
   composerTarget?.dispose();
@@ -1914,6 +1912,7 @@ function captureObjects(): SceneObjectState[] {
 
 function clearPlaced(): void {
   if (gizmo) gizmo.detach();
+  if (placed.value.length) invalidateLightingCache();
   for (const item of placed.value) {
     scene?.remove(item.object3d);
     disposeObject(item.object3d);
@@ -1926,7 +1925,15 @@ async function applySessionState(state: SceneSessionState): Promise<void> {
   clearPlaced();
   sessionId.value = state.id;
   sessionTitle.value = state.title;
-  Object.assign(lighting, state.lighting);
+  Object.assign(lighting, {
+    fog_density: 0.25,
+    weather: "clear",
+    rain_intensity: 0,
+    wetness: 0,
+    night_mode: false,
+    bloom_strength: 0,
+    ...withWeatherDefaults(restoreWeather(state)),
+  });
   sceneTextureName.value = state.ground_texture || "";
   if (state.ground_texture?.startsWith("scene:")) {
     const mesh = sceneMeshes.value.find((m) => m.code === state.ground_texture?.slice(6));
@@ -1989,15 +1996,17 @@ async function saveCurrentSession(): Promise<void> {
       objects: captureObjects(),
       ground_texture: sceneTextureName.value || null,
     };
-    if (sessionId.value) {
-      const state = await saveSceneSession(sessionId.value, payload);
-      sessionId.value = state.id;
-    } else {
-      const state = await createSceneSession(payload);
-      sessionId.value = state.id;
-      sessionTitle.value = state.title;
-    }
-    sessionMessage.value = "场景已保存";
+    const state = sessionId.value
+      ? await saveSceneSession(sessionId.value, payload)
+      : await createSceneSession(payload);
+    sessionId.value = state.id;
+    sessionTitle.value = state.title;
+    const weatherStorage = rememberWeather(state, payload.lighting);
+    sessionMessage.value = weatherStorage === "browser"
+      ? "场景已保存。当前服务暂未保存的天气参数已保留在此浏览器。"
+      : weatherStorage === "incomplete"
+        ? "场景已保存。服务版本较旧且浏览器存储不可用，部分天气参数无法保存。"
+        : "场景已保存";
     await refreshSessions();
   } catch (error) {
     sessionMessage.value = `保存失败：${error instanceof Error ? error.message : String(error)}`;
@@ -2084,6 +2093,16 @@ async function activateRouteScene(route: WorkspaceRoute): Promise<void> {
   if (target) {
     await loadSceneMesh(target, false, false);
     sessionTitle.value = target.label;
+    if (activeSceneCode.value !== target.code || currentRoute.value !== "blender") return;
+    const light = lightingFromLink(props.initialLighting);
+    if (light) {
+      lightingMode.value = "relight_all";
+      Object.assign(lighting, light);
+      inspectorTab.value = "light";
+    }
+    if (props.initialView === "street" && streetAvailable.value) cameraView("street");
+    if (props.initialView === "left" || props.initialView === "right" ||
+        props.initialView === "back" || props.initialView === "top") cameraView(props.initialView);
   }
 }
 
@@ -2288,6 +2307,7 @@ function setLightingModeSafe(mode: LightingMode): void {
             <button v-if="loadedMeta.modeledObjects" type="button" @click="cameraView('right')">右侧</button>
             <button type="button" @click="cameraView('back')">背面视角</button>
             <button type="button" @click="cameraView('top')">俯视</button>
+            <button v-if="streetAvailable" type="button" @click="cameraView('street')">街道视角</button>
             <button type="button" :class="{ active: autoOrbit }" @click="autoOrbit = !autoOrbit">
               {{ autoOrbit ? "暂停环绕" : "自动环绕" }}
             </button>
@@ -2475,6 +2495,7 @@ function setLightingModeSafe(mode: LightingMode): void {
               <button v-if="loadedMeta.modeledObjects" type="button" @click="cameraView('right')">右侧</button>
               <button type="button" @click="cameraView('back')">背面视角</button>
               <button type="button" @click="cameraView('top')">俯视</button>
+              <button v-if="streetAvailable" type="button" @click="cameraView('street')">街道视角</button>
               <button type="button" :class="{ active: autoOrbit }" @click="autoOrbit = !autoOrbit">
                 {{ autoOrbit ? "暂停环绕" : "自动环绕" }}
               </button>

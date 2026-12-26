@@ -98,6 +98,24 @@ test('standalone asset, session, export and optional refinement APIs', async t =
   const restored = await call(`/api/scene/sessions/${s.id}`);
   assert.deepEqual(restored.objects[0].position, [1, 0, 2]);
   assert.equal(restored.lighting.intensity, 2);
+  // A session saved before cloud and snow coverage existed leaves them unset.
+  assert.equal(restored.lighting.cloud_cover, undefined);
+  assert.equal(restored.lighting.snow_cover, undefined);
+  const winter = { weather: 'snow', night_mode: true, cloud_cover: .79, snow_cover: .65,
+    fog_density: .36, rain_intensity: .4, wetness: .1, bloom_strength: .25 };
+  await call(`/api/scene/sessions/${s.id}`, 'PUT', { lighting: winter });
+  const snowy = await call(`/api/scene/sessions/${s.id}`);
+  assert.deepEqual(snowy.lighting, { ...restored.lighting, ...winter });
+  await call(`/api/scene/sessions/${s.id}`, 'PUT', {
+    lighting: { weather: 'clear', rain_intensity: 0, cloud_cover: 1.5, wetness: -.2 },
+  });
+  const stopped = await call(`/api/scene/sessions/${s.id}`);
+  assert.deepEqual(stopped.lighting, { ...snowy.lighting, weather: 'clear', rain_intensity: 0,
+    cloud_cover: 1, wetness: 0 });
+  await call(`/api/scene/sessions/${s.id}`, 'PUT', { lighting: { cloud_cover: 0, snow_cover: 0 } });
+  const dry = await call(`/api/scene/sessions/${s.id}`);
+  assert.equal(dry.lighting.cloud_cover, 0);
+  assert.equal(dry.lighting.snow_cover, 0);
   const task = await call('/api/generate', 'POST', { type: 'scene_export', params: { frames: [{ image_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', width: 1, height: 1, objects: [{ name: 'demo', xmin: 0, ymin: 0, xmax: 1, ymax: 1 }] }] } });
   const zip = Buffer.from(await (await fetch(base + `/api/scene/exports/${task.task_id}/download`)).arrayBuffer());
   assert.equal(zip.readUInt32LE(0), 0x04034b50);

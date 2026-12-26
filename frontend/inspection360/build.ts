@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Plugin } from "vite";
 
-// Only publish the two demo orbits. Build logs, source photos, .blend files
+// Only publish the listed demo renders. Build logs, source photos, .blend files
 // and other local reconstruction products must stay out of the web root.
 const samples = [
   { site: "estate", label: "英伦街区", code: "UK_VILLAGE_HD" },
@@ -10,12 +10,25 @@ const samples = [
 ];
 const frames = Array.from({ length: 24 }, (_, i) => "orbit/view_" + String(i).padStart(3, "0") + ".jpg");
 const street = "qc/07_street_level.png";
+const conditions = ["day", "sunset", "overcast", "rain", "snow", "night"];
+const lightingFrames = ["before", "village", "street", "estate", "lane"]
+  .flatMap(view => conditions.map(weather => view + "-" + weather + ".png"))
+  .concat("street-rain-night.png");
 
 export function inspectionGallery(): Plugin {
   return {
     name: "inspection-gallery",
     apply: "build",
     generateBundle() {
+      // Rebuild the local comparison only when every matched frame exists.
+      // Never copy arbitrary capture folders or scripts from the QA output.
+      const comparison = resolve(import.meta.dirname, "../../artifacts/lighting-qa/comparison");
+      if (lightingFrames.every(file => existsSync(resolve(comparison, file)))) {
+        for (const file of [...lightingFrames, "index.html", "compare.js"]) {
+          const dir = file.endsWith(".png") ? comparison : resolve(import.meta.dirname, "lighting");
+          this.emitFile({ type: "asset", fileName: "lighting/" + file, source: readFileSync(resolve(dir, file)) });
+        }
+      }
       const scenes = [];
       const emit = (name: string, source: string | Buffer) =>
         this.emitFile({ type: "asset", fileName: "360/" + name, source });

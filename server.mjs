@@ -13,7 +13,19 @@ const DATA = process.env.SCENE_DATA_DIR || path.join(ROOT, 'data');
 const PORT = Number(process.env.PORT || 8090);
 const HOST = process.env.HOST || '127.0.0.1';
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.glb': 'model/gltf-binary', '.ply': 'application/octet-stream', '.spz': 'application/octet-stream', '.splat': 'application/octet-stream', '.ksplat': 'application/octet-stream', '.sog': 'application/octet-stream', '.wasm': 'application/wasm', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.zip': 'application/zip', '.woff2': 'font/woff2' };
-const lightingDefault = { azimuth: 55, elevation: 58, intensity: 2.6, ambient: .6, temperature: 5700 };
+const lightingDefault = {
+  azimuth: 55,
+  elevation: 58,
+  intensity: 2.6,
+  ambient: .6,
+  temperature: 5700,
+  fog_density: 0.25,
+  weather: 'clear',
+  rain_intensity: 0,
+  wetness: 0,
+  night_mode: false,
+  bloom_strength: 0,
+};
 await mkdir(path.join(DATA, 'sessions'), { recursive: true });
 await mkdir(path.join(DATA, 'exports'), { recursive: true });
 await mkdir(path.join(DATA, 'refinements'), { recursive: true });
@@ -405,7 +417,22 @@ function vector(raw, fallback) {
   return raw;
 }
 function normalizeSession(input, existing = {}) {
-  const light = Object.fromEntries(Object.entries(lightingDefault).map(([k, v]) => [k, Number.isFinite(input.lighting?.[k]) ? input.lighting[k] : existing.lighting?.[k] ?? v]));
+  const numericLightKeys = ['azimuth', 'elevation', 'intensity', 'ambient', 'temperature', 'fog_density', 'rain_intensity', 'wetness', 'bloom_strength'];
+  const unitLightKeys = new Set(['fog_density', 'rain_intensity', 'wetness', 'bloom_strength']);
+  const light = Object.fromEntries(numericLightKeys.map((k) => {
+    const raw = Number.isFinite(input.lighting?.[k]) ? Number(input.lighting[k]) : (existing.lighting?.[k] ?? lightingDefault[k]);
+    return [k, unitLightKeys.has(k) ? Math.min(1, Math.max(0, raw)) : raw];
+  }));
+  const rawWeather = input.lighting?.weather ?? existing.lighting?.weather ?? lightingDefault.weather;
+  light.weather = rawWeather === 'rain' || rawWeather === 'snow' || rawWeather === 'clear' ? rawWeather : 'clear';
+  // Keep absent fields absent so older sessions can derive them from their original weather.
+  for (const key of ['cloud_cover', 'snow_cover']) {
+    const value = Number.isFinite(input.lighting?.[key]) ? input.lighting[key] : existing.lighting?.[key];
+    if (Number.isFinite(value)) light[key] = Math.min(1, Math.max(0, value));
+  }
+  light.night_mode = typeof input.lighting?.night_mode === 'boolean'
+    ? input.lighting.night_mode
+    : Boolean(existing.lighting?.night_mode ?? lightingDefault.night_mode);
   return { id: existing.id || randomUUID(), title: String(input.title || existing.title || '未命名场景').slice(0, 150), lighting: light, ground_texture: input.ground_texture ?? existing.ground_texture ?? null,
     objects: (input.objects || existing.objects || []).map((o, i) => ({ id: o.id || randomUUID(), asset_code: safeName(o.asset_code), label: String(o.label || o.asset_code), kind: o.kind || 'equipment', position: vector(o.position, [0, 0, 0]), rotation: vector(o.rotation, [0, 0, 0]), scale: vector(o.scale, [1, 1, 1]), sort_order: i })),
     created_at: existing.created_at || new Date().toISOString(), updated_at: new Date().toISOString() };
