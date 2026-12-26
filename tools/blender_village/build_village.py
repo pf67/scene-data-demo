@@ -228,6 +228,30 @@ def pack_building_rects(is_gable: bool, cell_x0: int, cell_y0: int, cell_size: i
     }
 
 
+def add_roof_overhang(
+    bm: bmesh.types.BMesh, inner: np.ndarray, outer: np.ndarray, *, closed: bool,
+) -> None:
+    """Build only the projecting rim, keeping the house's textured roof exposed.
+
+    For a pitched roof the first and last vertices lie on the ridge. Each
+    half stops there, with a cap at either end of its U-shaped overhang.
+    """
+    down = np.array([0.0, 0.115, 0.0])
+    inside, outside, below_in, below_out = [
+        [bm.verts.new(world_to_blender(p)) for p in ring]
+        for ring in (inner, outer, inner - down, outer - down)
+    ]
+    for i in range(len(inner) if closed else len(inner) - 1):
+        j = (i + 1) % len(inner)
+        bm.faces.new([inside[i], outside[i], outside[j], inside[j]])
+        bm.faces.new([below_in[i], below_in[j], below_out[j], below_out[i]])
+        bm.faces.new([outside[i], below_out[i], below_out[j], outside[j]])
+        bm.faces.new([inside[i], inside[j], below_in[j], below_in[i]])
+    if not closed:
+        for i in (0, -1):
+            bm.faces.new([inside[i], outside[i], below_out[i], below_in[i]])
+
+
 def add_bm_box(
     bm: bmesh.types.BMesh,
     center_w: np.ndarray,
@@ -362,8 +386,10 @@ def add_bm_sedan(
     bm_taillights: bmesh.types.BMesh,
     base_c: np.ndarray,
     yaw: float,
+    *,
+    estate: bool = False,
 ) -> None:
-    """Build a sculpted 3-station hatchback/sedan silhouette instead of raw stacked boxes."""
+    """Model the shell, glazing and exposed trim in the detected 4.44 m footprint."""
     cy, sy = math.cos(yaw), math.sin(yaw)
     f_dir = np.array([cy, 0.0, -sy], dtype=np.float64)
     r_dir = np.array([sy, 0.0, cy], dtype=np.float64)
@@ -371,80 +397,86 @@ def add_bm_sedan(
     def to_w(lx: float, ly: float, lz: float) -> np.ndarray:
         return base_c + f_dir * lx + np.array([0.0, ly, 0.0]) + r_dir * lz
 
-    # 6 longitudinal loft stations: x in [-2.22 .. +2.22], tapered front bumper -> hood -> cowl -> roof -> trunk -> tail
-    stations = [
-        (-2.22, 0.24, 0.62, 0.78),
-        (-2.10, 0.22, 0.76, 0.86),
-        (-0.88, 0.22, 0.88, 0.88),
-        (1.05, 0.22, 0.90, 0.88),
-        (2.08, 0.23, 0.80, 0.85),
-        (2.22, 0.26, 0.66, 0.76),
-    ]
-    rings = []
-    for lx, y_lo, y_hi, hw in stations:
-        rings.append([
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_lo, -hw))),
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_lo, hw))),
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_hi, hw * 0.94))),
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_hi, -hw * 0.94))),
-        ])
-    bm_paint.faces.new(rings[0][::-1])
-    for r0, r1 in zip(rings, rings[1:]):
-        for k in range(4):
-            kn = (k + 1) % 4
-            bm_paint.faces.new([r0[k], r0[kn], r1[kn], r1[k]])
-    bm_paint.faces.new(rings[-1])
+    def box(bm, center, size):
+        add_bm_box(bm, to_w(*center), np.asarray(size), rot_yaw_w=yaw)
 
-    # Sculpted greenhouse cabin (sloped windshield + arched roof + sloped rear glass)
-    cab_stations = [
-        (-0.92, 0.84, 0.86, 0.78),
-        (-0.32, 0.84, 1.38, 0.68),
-        (0.88, 0.84, 1.36, 0.68),
-        (1.52, 0.84, 0.88, 0.76),
-    ]
-    c_rings = []
-    for lx, y_lo, y_hi, hw in cab_stations:
-        c_rings.append([
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_lo, -hw))),
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_lo, hw))),
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_hi, hw * 0.92))),
-            bm_paint.verts.new(world_to_blender(to_w(lx, y_hi, -hw * 0.92))),
-        ])
-    bm_paint.faces.new(c_rings[0][::-1])
-    for r0, r1 in zip(c_rings, c_rings[1:]):
-        for k in range(4):
-            kn = (k + 1) % 4
-            bm_paint.faces.new([r0[k], r0[kn], r1[kn], r1[k]])
-    bm_paint.faces.new(c_rings[-1])
+    def loft(bm, sections):
+        """Closed rings with shared corners and distinct bevel facets."""
+        previous = None
+        for points in sections:
+            current = [bm.verts.new(world_to_blender(to_w(*p))) for p in points]
+            if previous is None:
+                bm.faces.new(current[::-1])
+            else:
+                for i in range(len(current)):
+                    bm.faces.new([previous[i-1], previous[i], current[i], current[i-1]])
+            previous = current
+        bm.faces.new(previous)
 
-    # Slightly inset dark window band overlapping cabin sides, windshield, and rear glass
-    w_rings = []
-    for lx, y_lo, y_hi, hw in [(-0.85, 0.88, 0.91, 0.77), (-0.30, 0.88, 1.32, 0.695), (0.85, 0.88, 1.30, 0.695), (1.44, 0.88, 0.91, 0.75)]:
-        w_rings.append([
-            bm_glass.verts.new(world_to_blender(to_w(lx, y_lo, -hw))),
-            bm_glass.verts.new(world_to_blender(to_w(lx, y_lo, hw))),
-            bm_glass.verts.new(world_to_blender(to_w(lx, y_hi, hw * 0.93))),
-            bm_glass.verts.new(world_to_blender(to_w(lx, y_hi, -hw * 0.93))),
-        ])
-    bm_glass.faces.new(w_rings[0][::-1])
-    for r0, r1 in zip(w_rings, w_rings[1:]):
-        for k in range(4):
-            kn = (k + 1) % 4
-            bm_glass.faces.new([r0[k], r0[kn], r1[kn], r1[k]])
-    bm_glass.faces.new(w_rings[-1])
+    belt = .99 if estate else .91
+    roof = 1.57 if estate else 1.41
+    rear, rear_top = (-1.91, -1.48) if estate else (-1.63, -.77)
+    # Leave actual wheel openings under the fenders. The narrower chassis
+    # behind them keeps the road from showing through above the tyres.
+    sections = []
+    for x, low, top, w in (
+        (-2.16, .26, .81, .76), (-1.98, .21, belt, .85),
+        (-1.71, .20, belt, .87), (-1.65, .54, belt, .87),
+        (-1.48, .67, belt, .87), (-1.20, .67, belt, .87),
+        (-1.03, .54, belt, .87), (-.97, .18, belt, .87),
+        (.99, .18, belt, .87), (1.05, .54, belt, .87),
+        (1.22, .67, belt-.02, .87), (1.50, .67, belt-.05, .87),
+        (1.67, .54, belt-.08, .87), (1.73, .20, belt-.09, .87),
+        (2.03, .22, .76, .84), (2.16, .27, .68, .75),
+    ):
+        sections.append([(x, low, -w), (x, low, w), (x, top-.08, w),
+                         (x, top, w-.085), (x, top, .085-w), (x, top-.08, -w)])
+    loft(bm_paint, sections)
+    box(bm_wheels, (0, .42, 0), (3.80, .46, 1.37))
 
-    # Headlights, grille, taillights & 4 wheels with alloy rims
-    for side in (-1.0, 1.0):
-        add_bm_box(bm_lights, to_w(2.14, 0.56, side * 0.58), np.array([0.14, 0.16, 0.28]), rot_yaw_w=yaw)
-        add_bm_box(bm_taillights, to_w(-2.14, 0.56, side * 0.56), np.array([0.12, 0.14, 0.30]), rot_yaw_w=yaw)
-    add_bm_box(bm_trim, to_w(2.16, 0.44, 0.0), np.array([0.10, 0.20, 0.72]), rot_yaw_w=yaw)
+    def cabin(x0, x1, y, width):
+        return [(x0, y, -width), (x0, y, width), (x1, y, width), (x1, y, -width)]
+
+    # Glazing is the actual outer cabin surface. Pillars meet a separate roof
+    # cap, with no opaque cabin hidden just in front of the windscreens.
+    loft(bm_glass, [cabin(rear, 1.14, belt-.025, .787), cabin(rear_top, .39, roof, .65)])
+    loft(bm_paint, [cabin(rear_top-.045, .445, roof-.025, .677),
+                    cabin(rear_top+.08, .31, roof+.052, .615)])
+    for side in (-1., 1.):
+        for bottom_x, top_x, width in ((rear, rear_top, .14), (-.23, -.23, .079), (1.14, .39, .074)):
+            add_bm_prism_beam(bm_paint, to_w(bottom_x, belt-.027, side*.781),
+                               to_w(top_x, roof, side*.654), width, width)
+        box(bm_wheels, (-.18, .219, side*.869), (1.54, .077, .022))
+        box(bm_paint, (.825, belt+.058, side*.85), (.19, .102, .191))
+        for pos in (-.89, -.035):
+            box(bm_trim, (pos, belt-.154, side*.875), (.165, .034, .021))
+        # Lamps wrap around the corners, outside the closed front and rear caps.
+        box(bm_lights, (2.165, .593, side*.586), (.065, .118, .348))
+        box(bm_taillights, (-2.16, .677, side*.593), (.078, .164, .333))
+        box(bm_wheels, (side*2.164, .323, 0), (.09, .112, 1.494))
+        box(bm_trim, (side*2.177, .385, 0), (.045, .032, 1.31))
+        box(bm_lights, (side*2.202, .482, 0), (.025, .117, .48))
+    box(bm_wheels, (2.17, .514, 0), (.056, .239, .827))
+    box(bm_trim, (2.201, .588, 0), (.018, .025, .826))
+    box(bm_wheels, (-2.166, .49, 0), (.074, .169, .56))
 
     for wx in (-1.34, 1.36):
-        for wz in (-0.82, 0.82):
-            w_pos = base_c + f_dir * wx + r_dir * wz + np.array([0.0, 0.31, 0.0])
-            add_bm_tube(bm_wheels, [w_pos - r_dir * 0.11, w_pos + r_dir * 0.11], [0.31, 0.31], sides=12)
-            out_dir = r_dir * (1.0 if wz > 0 else -1.0)
-            add_bm_tube(bm_trim, [w_pos + out_dir * 0.08, w_pos + out_dir * 0.12], [0.18, 0.18], sides=10)
+        for side in (-1., 1.):
+            center = to_w(wx, .304, .785 * side)
+            out = r_dir * side
+            add_bm_tube(bm_wheels, [center-out*.108, center+out*.108], [.324, .324], sides=12)
+            # Open five-spoke alloy wheel over a recessed dark brake face.
+            def rim(r, angle):
+                point = to_w(wx+r*math.cos(angle), .304+r*math.sin(angle), side*.902)
+                return bm_trim.verts.new(world_to_blender(point))
+
+            rings = [[rim(r, i * math.pi / 5.) for i in range(10)] for r in (.204, .176, .052)]
+            outer, inner, hub = rings
+            bm_trim.faces.new(hub)
+            for i in range(10):
+                bm_trim.faces.new([outer[i-1], outer[i], inner[i], inner[i-1]])
+                if i % 2 == 0:
+                    bm_trim.faces.new([inner[i-1], inner[i], hub[i], hub[i-1]])
 
 
 def finalize_bmesh_object(
@@ -521,8 +553,8 @@ def _compute_photo_wall_score(
     nrm_w: np.ndarray,
     photo_cams: list[dict[str, Any]],
     *,
-    max_dist: float = 75.0,
-    min_cos: float = 0.70,
+    max_dist: float,
+    min_cos: float,
 ) -> float:
     """Fraction of 3x3 wall probes crisply observed unoccluded by CAM_ref."""
     if not photo_cams:
@@ -543,12 +575,17 @@ def _compute_photo_wall_score(
                 if dist > max_dist or dist < 1.5:
                     continue
                 d_b = delta / dist
-                if d_b.dot(nrm_b) < min_cos:
+                cosine = d_b.dot(nrm_b)
+                if cosine < min_cos:
                     continue
                 r_cw = np.asarray(cam["r_cw"], dtype=np.float64)
                 t_cw = np.asarray(cam["t_cw"], dtype=np.float64)
                 xc = r_cw @ pw + t_cw
                 if xc[2] <= 2.0:
+                    continue
+                # Pixel density along the most foreshortened tangent. A long
+                # lens can resolve a distant facade better than a wide lens.
+                if min(cam["fx"], cam["fy"]) * cosine / xc[2] < 2.25:
                     continue
                 u_px = xc[0] / xc[2] * cam["fx"] + cam["cx"]
                 v_px = xc[1] / xc[2] * cam["fy"] + cam["cy"]
@@ -565,6 +602,101 @@ def _compute_photo_wall_score(
             if ok_cam:
                 visible_probes += 1
     return visible_probes / total_probes
+
+
+def _resolved_facade_openings(face: dict, camera: dict, luma: np.ndarray) -> bool:
+    """Only replace modeled windows where the reference resolves openings."""
+    u, v = np.meshgrid(np.linspace(0.08, 0.92, 40), np.linspace(0.12, 0.87, 20))
+    pts = np.asarray(face["origin_3d"]) + u[..., None] * face["u_span_3d"] + v[..., None] * face["v_span_3d"]
+    xc = pts @ np.asarray(camera["r_cw"]).T + camera["t_cw"]
+    if np.min(xc[..., 2]) <= 2.0:
+        return False
+    x = xc[..., 0] / xc[..., 2] * camera["fx"] + camera["cx"]
+    y = xc[..., 1] / xc[..., 2] * camera["fy"] + camera["cy"]
+    h, w = luma.shape
+    if x.min() < 0 or x.max() >= w or y.min() < 0 or y.max() >= h:
+        return False
+    if np.ptp(x) < 38 or np.hypot(x[-1] - x[0], y[-1] - y[0]).mean() < 18:
+        return False
+    sample = luma[y.astype(int), x.astype(int)]
+    # Linear light. Look for dark patches flanked by lighter wall in multiple
+    # scanlines, rather than accepting an entire shadowed wall or a roof edge.
+    dark = sample < np.median(sample) * 0.44
+    bounded = dark & np.maximum.accumulate(~dark, axis=1) & np.maximum.accumulate(~dark[:, ::-1], axis=1)[:, ::-1]
+    return 0.04 < bounded.mean() < 0.38 and (bounded[:-1] & bounded[1:]).sum() >= 16
+
+
+def build_horizon(bounds, material, collection, color):
+    """Continuous, low relief beyond the surveyed rectangle, outside the editable ground."""
+    xmin, xmax, zmin, zmax = bounds
+    bm = bmesh.new()
+    layer = bm.loops.layers.float_color.new("Meadow")
+    rings = []
+    for i in range(18):
+        d = 2.6 * i**2 - .35
+        corners = np.array([[xmin-d,zmin-d], [xmin-d,zmax+d], [xmax+d,zmax+d], [xmax+d,zmin-d]])
+        verts = []
+        for a, b in zip(corners, np.roll(corners, -1, axis=0)):
+            for x, z in np.linspace(a, b, 64, endpoint=False):
+                ridges = (1.4 + .43*math.cos(.009*x-.007*z) + .53*math.sin(.011*z+.006*x)
+                          + .22*math.sin(.017*x+.021*z) + .07*math.sin(.056*x-.029*z))
+                h = -.32 + ridges * max(d, 0.)**1.2 * .004
+                verts.append(bm.verts.new(world_to_blender((x, h, z))))
+        rings.append(verts)
+    for prev, curr in zip(rings, rings[1:]):
+        for j in range(len(curr)):
+            face = bm.faces.new((prev[j-1], curr[j-1], curr[j], prev[j]))
+            for loop in face.loops:
+                x, y, h = loop.vert.co
+                warm = math.sin(.05*x+.013*y) * .08
+                value = .90 + .13*math.sin(.017*x-.032*y) + .07*math.sin(.11*x+.08*y)
+                haze = min(.82, max(0., (math.hypot(x,y)-230.) / 830.))
+                tint = np.array(color) * [value+warm, value, value-warm]
+                loop[layer] = (*((1.-haze)*tint + haze*np.array([.37,.46,.55])), 1.)
+    nt = material.node_tree
+    vertex_color = nt.nodes.new("ShaderNodeVertexColor")
+    vertex_color.layer_name = "Meadow"
+    shader = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    nt.links.new(vertex_color.outputs["Color"], shader.inputs["Base Color"])
+    finalize_bmesh_object("horizon_meadow_skirt", bm, material, collection,
+                          skip_auto_uv=True, smooth=True, force_up_normals=True)
+
+
+def add_site_features(spec, collection, masonry, trim, slate, metal, timber):
+    """Mesh low roofs, kerbs, garden fence panels, rails and posts in world metres."""
+    groups = {m: bmesh.new() for m in (masonry, trim, slate, metal, timber)}
+    for shed in spec.get("outbuildings", []):
+        p = np.asarray(shed["footprint_xz"])
+        dx, dz = p[1] - p[0]
+        length, depth = np.hypot(dx, dz), np.linalg.norm(p[2] - p[1])
+        yaw = math.atan2(-dz, dx)
+        x, z = p.mean(axis=0)
+        h = float(shed["height_m"])
+        add_bm_box(groups[masonry], [x, h/2, z], [length, h, depth], yaw)
+        roof_mat = metal if shed["roof"] == "metal" else slate
+        add_bm_box(groups[roof_mat], [x, h + .045, z], [length + .28, .12, depth + .30], yaw)
+        center = np.array([x, 0, z])
+        front = np.array([math.cos(yaw), 0., -math.sin(yaw)])
+        door = center + (length/2 + .022) * front
+        width = min(depth - .28, 2.35)
+        door_h = min(h - .16, 2.14)
+        add_bm_box(groups[timber], door + [0., door_h/2, 0.], [.065, door_h, width], yaw)
+        add_bm_box(groups[trim], door + [0., door_h, 0.], [.18, .09, width+.14], yaw)
+    for seg in spec.get("site_edges", []):
+        a, b = [np.array([x, 0., z]) for x, z in (seg["a_xz"], seg["b_xz"])]
+        h = seg["height_m"]
+        if seg["kind"] == "kerb":
+            add_bm_beam(groups[trim], a, b, .18, h, y_base=-.02)
+            continue
+        add_bm_beam(groups[timber], a, b, .08, h-.10, y_base=.03)
+        add_bm_beam(groups[trim], a, b, .12, .065, y_base=h-.07)
+        for pos in np.linspace(a, b, math.ceil(np.linalg.norm(b-a) / 2.6)+1):
+            add_bm_box(groups[timber], pos + [0., h*.52, 0.], [.14, h*1.04, .14])
+    for mat, bm in groups.items():
+        if bm.verts:
+            finalize_bmesh_object("Site_" + mat.name, bm, mat, collection)
+        else:
+            bm.free()
 
 
 def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
@@ -745,6 +877,8 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
         "Foliage_Shrub", rgba_path=fol["shrub"]["rgba"], normal_path=fol["shrub"]["normal"], rough_path=fol["shrub"]["roughness"],
     )
     car_mats = {
+        "black": make_pbr_material("Car_Paint_Black", base_color=(0.019, 0.023, 0.030, 1.0), roughness=0.23, metallic=0.35),
+        "red": make_pbr_material("Car_Paint_Red", base_color=(0.48, 0.032, 0.022, 1.0), roughness=0.26, metallic=0.28),
         "white": make_pbr_material("Car_Paint_White", base_color=(0.68, 0.67, 0.64, 1.0), roughness=0.28, specular=0.68),
         "silver": make_pbr_material("Car_Paint_Silver", base_color=(0.56, 0.58, 0.62, 1.0), roughness=0.24, metallic=0.55, specular=0.78),
         "charcoal": make_pbr_material("Car_Paint_Charcoal", base_color=(0.11, 0.12, 0.14, 1.0), roughness=0.24, metallic=0.35, specular=0.72),
@@ -790,17 +924,20 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
     finalize_bmesh_object("village_ground", bm_g, mat_ground, col_terrain, skip_auto_uv=True, force_up_normals=True)
 
     bm_earth = bmesh.new()
-    add_bm_box(bm_earth, np.array([(bx0 + bx1) * 0.5, -1.05, (bz0 + bz1) * 0.5]), np.array([bx1 - bx0, 2.0, bz1 - bz0]))
+    # At aerial distances a few centimetres can occupy a single 24-bit
+    # depth bin. Separate the support layers from the photographed terrain.
+    add_bm_box(bm_earth, np.array([(bx0 + bx1) * 0.5, -1.65, (bz0 + bz1) * 0.5]), np.array([bx1 - bx0, 2.0, bz1 - bz0]))
     finalize_bmesh_object("earth_foundation", bm_earth, mat_earth, col_terrain)
 
-    bm_horizon = bmesh.new()
-    add_bm_box(bm_horizon, np.array([(bx0 + bx1) * 0.5, -0.55, (bz0 + bz1) * 0.5]), np.array([1500.0, 0.96, 1500.0]))
-    finalize_bmesh_object("horizon_meadow_skirt", bm_horizon, mat_horizon, col_terrain)
+    build_horizon(spec["groundBounds"], mat_horizon, col_terrain, horizon_rgb)
 
     # Dedicated high-res tiled Road_Asphalt_Carriageway & Road_Concrete_Aprons!
     left_arr = np.asarray(spec.get("road_left_edge_xz") or [], dtype=np.float64)
     right_arr = np.asarray(spec.get("road_right_edge_xz") or [], dtype=np.float64)
-    if len(left_arr) >= 2 and len(right_arr) >= 2:
+    # Photo reconstructions already contain the measured street network in
+    # the orthophoto. A uniform strip and concrete shoulders would hide lanes
+    # and extend through lawns. Keep dedicated PBR roads for authored layouts.
+    if spec.get("road_surface_mode") != "orthophoto" and len(left_arr) >= 2 and len(right_arr) >= 2:
         dl0 = (left_arr[0] - left_arr[1]) / max(float(np.linalg.norm(left_arr[0] - left_arr[1])), 1e-6)
         dl1 = (left_arr[-1] - left_arr[-2]) / max(float(np.linalg.norm(left_arr[-1] - left_arr[-2])), 1e-6)
         dr0 = (right_arr[0] - right_arr[1]) / max(float(np.linalg.norm(right_arr[0] - right_arr[1])), 1e-6)
@@ -914,6 +1051,8 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
     else:
         bm_gate_roof.free()
 
+    add_site_features(spec, col_yards, mat_plaster_wall, mat_concrete, mat_roof_slate, mat_roof_silver, mat_iron_gate)
+
     # 6. COL_Buildings_Main (build ALL 110+ closed watertight buildings FIRST so BVH is complete)
     bm_roof_tile = bmesh.new()
     bm_roof_silv = bmesh.new()
@@ -942,12 +1081,17 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
         row_cell = slot // cols_n
         cell_x0, cell_y0 = col_cell * cell_sz, row_cell * cell_sz
 
-        top = np.asarray(b["points_3d"], dtype=np.float64)
+        top = np.asarray(b["points_3d"], dtype=np.float64).copy()
         n = len(top)
         bot = top.copy()
         bot[:, 1] = 0.0
         rise = float(b["ridge_rise"])
         is_gable = rise > 0.05 and n == 4
+        is_shed = not is_gable and n == 4 and b["archetype"] in ("blue_shed", "metal_shed")
+        if is_shed:
+            # The pitched top itself must carry the camera UVs. A second solid
+            # roof slab would cover them and also occlude its own AO probes.
+            top[2:, 1] += 0.18
         rects = pack_building_rects(is_gable, cell_x0, cell_y0, cell_size=cell_sz)
 
         bm = bmesh.new()
@@ -979,11 +1123,11 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
             r2 = 0.5 * (b3 + c3) + np.array([0.0, rise, 0.0])
             vr1 = bm.verts.new(world_to_blender(r1))
             vr2 = bm.verts.new(world_to_blender(r2))
-            f_r0 = bm.faces.new([va, vb, vr2, vr1])
+            f_r0 = bm.faces.new([vr2, vr1, va, vb])
             f_r1 = bm.faces.new([vr1, vr2, vc, vd])
             f_g0 = bm.faces.new([va, vr1, vd])
             f_g1 = bm.faces.new([vb, vc, vr2])
-            face_records.append((f_r0, np.array([a3, b3, r2, r1]), "roof", rects["roof_0"], "roof", b["roof_swatch"], -1))
+            face_records.append((f_r0, np.array([r2, r1, a3, b3]), "roof", rects["roof_0"], "roof", b["roof_swatch"], -1))
             face_records.append((f_r1, np.array([r1, r2, c3, d3]), "roof", rects["roof_1"], "roof", b["roof_swatch"], -1))
             face_records.append((f_g0, np.array([a3, r1, d3]), "wall", rects["gable_0"], "gable_end", b.get("side_wall_swatch", b["wall_swatch"]), -1))
             face_records.append((f_g1, np.array([b3, c3, r2]), "wall", rects["gable_1"], "gable_end", b.get("side_wall_swatch", b["wall_swatch"]), -1))
@@ -1008,36 +1152,33 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
                 q_e1 = e1 + out_slope * 0.42 + out_ridge * 0.34
                 q_r0 = p_top0 - out_ridge * 0.34
                 q_r1 = p_top1 + out_ridge * 0.34
-                s_n = np.cross(q_e1 - q_e0, q_r0 - q_e0)
-                if s_n[1] < 0:
-                    s_n = -s_n
-                s_n /= max(float(np.linalg.norm(s_n)), 1e-6)
-                sv = [bm_eave.verts.new(world_to_blender(p)) for p in (q_e0 + s_n * 0.015, q_e1 + s_n * 0.015, q_r1 + s_n * 0.015, q_r0 + s_n * 0.015, q_e0 + s_n * 0.13, q_e1 + s_n * 0.13, q_r1 + s_n * 0.13, q_r0 + s_n * 0.13)]
-                for ff in ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)):
-                    bm_eave.faces.new([sv[k] for k in ff])
-            add_bm_prism_beam(bm_trim_conc, r1 - out_ridge * 0.36 + [0, 0.13, 0], r2 + out_ridge * 0.36 + [0, 0.13, 0], 0.24, 0.16)
+                add_roof_overhang(
+                    bm_eave, np.array([p_top0, e0, e1, p_top1]),
+                    np.array([q_r0, q_e0, q_e1, q_r1]), closed=False,
+                )
+            add_bm_prism_beam(bm_eave, r1 - out_ridge * 0.36, r2 + out_ridge * 0.36, 0.22, 0.12)
         else:
             f_top = bm.faces.new(top_v)
             face_records.append((f_top, top, "roof", rects["roof_0"], "roof", b["roof_swatch"], -1))
-            if b["archetype"] in ("blue_shed", "metal_shed") and n == 4:
+            if is_shed:
                 bm_shed = bm_roof_blue if b["roof_swatch"] == "corrugated_blue" else bm_roof_silv
                 c_shed = top.mean(0)
-                sh_b = [c_shed + (p - c_shed) * 1.09 + np.array([0.0, 0.015, 0.0]) for p in top]
-                sh_t = [c_shed + (p - c_shed) * 1.09 + np.array([0.0, 0.11, 0.0]) for p in top]
-                sh_t[2][1] += 0.18
-                sh_t[3][1] += 0.18
-                sv = [bm_shed.verts.new(world_to_blender(p)) for p in (sh_b + sh_t)]
-                for ff in ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)):
-                    bm_shed.faces.new([sv[k] for k in ff])
+                add_roof_overhang(bm_shed, top, c_shed + (top - c_shed) * 1.09, closed=True)
 
+        # Reorienting faces can reverse or rotate their loops. Retain the
+        # original vertex-to-basis correspondence through that operation.
+        source_vertices = {face: tuple(face.verts) for face, *_ in face_records}
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.normal_update()
         bm.faces.ensure_lookup_table()
 
         wall_recs_for_b = []
         for f_obj, f_pts, role, rect_px, wall_role, sw_name, edge_ei in face_records:
             rx0, ry0, rx1, ry1 = rect_px
             origin_3d, u_span_3d, v_span_3d, st_poly = compute_face_basis_st(f_pts, prefer_up_v=(role == "wall"))
-            for loop, (su, sv) in zip(f_obj.loops, st_poly):
+            st_by_vert = dict(zip(source_vertices[f_obj], st_poly))
+            for loop in f_obj.loops:
+                su, sv = st_by_vert[loop.vert]
                 loop[uv_layer].uv = ((rx0 + su * (rx1 - rx0)) / ATLAS_SIZE, 1.0 - (ry0 + sv * (ry1 - ry0)) / ATLAS_SIZE)
             n_bl = f_obj.normal
             nrm_w_out = np.array([float(n_bl.x), float(n_bl.z), float(-n_bl.y)], dtype=np.float64)
@@ -1058,7 +1199,7 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
                 "v_span_3d": [round(float(x), 5) for x in v_span_3d],
                 "normal_world": [round(float(x), 5) for x in nrm_w_out],
                 "st_poly": [[round(c[0], 5), round(c[1], 5)] for c in st_poly],
-                "bake_mode": "pbr_procedural",
+                "bake_mode": "photo_roof" if is_core and role == "roof" else "pbr_procedural",
                 "photo_wall_score": 0.0,
             }
             uv_atlas_map["faces"].append(frec)
@@ -1082,8 +1223,18 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
     bvh_vis = _build_collection_bvh(("COL_Buildings_Main", "COL_Courtyards_Walls"))
     ref_photo_cams = [c for c in cams_spec if c["source_clip"] == "ref"]
     novel_photo_cams = [c for c in cams_spec if c.get("allow_facade_bake", False)]
-    facade_max_dist = float(spec.get("photo_facade_max_dist", 75.0))
-    facade_min_cos = float(spec.get("photo_facade_min_cos", 0.70))
+    ref_range = float(np.linalg.norm(np.asarray(spec["camera"]["position"]) - spec["camera"]["target"]))
+    facade_max_dist = float(spec.get("photo_facade_max_dist", max(75.0, ref_range * 1.7)))
+    facade_min_cos = float(spec.get("photo_facade_min_cos", 0.40))
+    uv_atlas_map["photo_facade_min_cos"] = facade_min_cos
+    uv_atlas_map["photo_facade_ref_dist"] = float(spec.get("photo_facade_ref_dist", max(58.0, ref_range * 0.90)))
+    ref_luma = None
+    if ref_photo_cams:
+        ref_img = bpy.data.images.load(ref_photo_cams[0]["image_path"], check_existing=True)
+        pixels = np.empty(len(ref_img.pixels), dtype=np.float32)
+        ref_img.pixels.foreach_get(pixels)
+        ref_luma = pixels.reshape(ref_img.size[1], ref_img.size[0], -1)[::-1, :, :3].mean(axis=2)
+        del pixels
     n_photo_facades = 0
     for b, wall_recs in building_wall_meta:
         if not b.get("is_core", True):
@@ -1101,9 +1252,13 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
                 max_dist=facade_max_dist,
                 min_cos=facade_min_cos,
             )
-            if ref_score >= 0.85:
+            if ref_score >= 0.66:
                 frec["photo_wall_score"] = round(ref_score, 3)
                 frec["bake_mode"] = "photo_facade"
+                frec["retain_windows"] = not (
+                    ref_score >= 0.85 and ref_luma is not None
+                    and _resolved_facade_openings(frec, ref_photo_cams[0], ref_luma)
+                )
                 n_photo_facades += 1
             elif novel_photo_cams:
                 mv_score = _compute_photo_wall_score(
@@ -1123,7 +1278,14 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
             else:
                 frec["photo_wall_score"] = round(ref_score, 3)
 
-    # 8. COL_Building_Details: parapets, brick cornices, solar heaters, & NON-photo_facade realistic windows
+    # 8. Closed recessed openings, roof fixtures, plinths and rainwater goods.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from facade_geometry import add_casing, chimney_positions, plinth_spans, recess_wall, wall_openings
+
+    bm_doors = [bmesh.new(), bmesh.new()]
+    bm_drain = bmesh.new()
+    bm_chimney = bmesh.new()
+    bm_stoop = bmesh.new()
     bm_win_glass = bmesh.new()
     uv_win_glass = bm_win_glass.loops.layers.uv.new("UVMap")
     bm_win_frame = bmesh.new()
@@ -1143,7 +1305,47 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
         bot = top.copy()
         bot[:, 1] = 0.0
         center_top = top.mean(0)
-        mode_by_ei = {r["edge_index"]: r["bake_mode"] for r in wall_recs}
+        house = bpy.data.objects[b["id"]]
+        shell = bmesh.new()
+        shell.from_mesh(house.data)
+        opening_counts = {"window": 0, "door": 0, "vent": 0, "shutter": 0}
+        rise = float(b["ridge_rise"])
+        lengths = np.linalg.norm(top - np.roll(top, -1, axis=0), axis=1)
+        eave_parity = 0 if n != 4 or lengths[0] + lengths[2] >= lengths[1] + lengths[3] else 1
+        exposed_walls = [i for i, wall in enumerate(b["walls"]) if wall["role"] != "party_wall"]
+        drain_edge = exposed_walls[idx % len(exposed_walls)] if exposed_walls else None
+        if n == 4 and rise > .05:
+            a3, b3, c3, d3 = np.roll(top, -eave_parity, axis=0)
+            ridge0 = (a3 + d3) / 2 + [0., rise, 0.]
+            ridge1 = (b3 + c3) / 2 + [0., rise, 0.]
+            ridge_length = np.linalg.norm(ridge1 - ridge0)
+            axis = (ridge1 - ridge0) / ridge_length
+            for apex, left, right, direction in ((ridge0, a3, d3, -axis), (ridge1, b3, c3, axis)):
+                # Bargeboards wrap both sloping verge ends. Their lower
+                # faces sit below the tiled edge rather than over the atlas.
+                outward = direction*.315 - [0., .106, 0.]
+                for end in (left, right):
+                    slope = end - apex
+                    tip = end + slope * (.42 / np.linalg.norm(slope))
+                    add_bm_prism_beam(bm_trim_conc, apex + outward, tip + outward, .082, .17)
+            if b["roof_swatch"] == "slate_roof":
+                # Narrow, raised lead flashings mark party lines on terraces,
+                # leaving the underlying continuous pitched shell intact.
+                units = max(1, round(ridge_length / 8.1))
+                for seam in range(1, units):
+                    t = seam / units
+                    apex = ridge0 + t*(ridge1-ridge0) + [0., .025, 0.]
+                    for start, end in ((a3, b3), (d3, c3)):
+                        lip = start + t*(end-start) + [0., .025, 0.]
+                        add_bm_prism_beam(bm_drain, apex, lip, .13, .06)
+        if b["roof_swatch"] == "slate_roof" and not b.get("solar_heater"):
+            for foot, yaw in chimney_positions(top, rise):
+                add_bm_box(bm_chimney, foot + [0., .30, 0.], np.array([.83, 1.24, .50]), rot_yaw_w=yaw)
+                add_bm_box(bm_drain, foot + [0., -.054, 0.], np.array([.91, .34, .59]), rot_yaw_w=yaw)
+                add_bm_box(bm_trim_conc, foot + [0., .97, 0.], np.array([.94, .12, .62]), rot_yaw_w=yaw)
+                for side in (-.18, .18):
+                    p = foot + [math.cos(yaw)*side, 1.02, -math.sin(yaw)*side]
+                    add_bm_tube(bm_chimney, [p, p + [0., .35, 0.]], [.13, .10], sides=8)
 
         if b["has_parapet"]:
             for p_a, p_b in zip(top, np.roll(top, -1, axis=0)):
@@ -1176,16 +1378,44 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
             if w_len < 3.0:
                 continue
             u_hat = w_dir / w_len
-            n_out = np.array([wall["outward_xz"][0], 0.0, wall["outward_xz"][1]], dtype=np.float64)
+            n_out = np.array([-u_hat[2], 0., u_hat[0]])
+            if np.dot(n_out, p0 - center_top) < 0:
+                n_out *= -1
             w_yaw = math.atan2(-u_hat[2], u_hat[0])
-            h_wall = float(b["height_m"])
+            h_wall = float(top[ei, 1])
+            apertures = wall_openings(b, ei, w_len, h_wall)
+            recess_wall(shell, p0, u_hat, w_len, h_wall, n_out, apertures)
 
             # Northern brick plinth + upper eave tile/brick cornice strip + 2-story belt course
-            add_bm_beam(bm_trim_brick, p0 + n_out * 0.03, p1 + n_out * 0.03, 0.07, 0.48, y_base=0.0)
+            for start, end in plinth_spans(w_len, apertures):
+                add_bm_beam(bm_trim_brick, p0 + start*u_hat + n_out*.025,
+                            p0 + end*u_hat + n_out*.025, .06, .32, y_base=-.02)
             if b.get("front_cornice_brick") and wall["role"] == "shopfront":
                 add_bm_beam(bm_trim_brick, p0 + n_out * 0.06, p1 + n_out * 0.06, 0.14, 0.22, y_base=h_wall - 0.14)
-            if b["stories"] == 2 and h_wall >= 5.2:
-                add_bm_beam(bm_trim_conc, p0 + n_out * 0.04, p1 + n_out * 0.04, 0.08, 0.14, y_base=2.88)
+            if b["stories"] == 2 and 5.2 <= h_wall < 6.9:
+                add_bm_beam(bm_trim_conc, p0 + n_out*.035, p1 + n_out*.035, .08, .12, y_base=h_wall / 2 - .06)
+
+            # Follow the actual slope to the outer, lowered lip of each pitched eave.
+            if rise > .05 and n == 4 and ei % 2 == eave_parity:
+                run = .5 * lengths[(ei + 1) % n]
+                slope_len = math.hypot(run, rise)
+                offset = n_out * (.42*run / slope_len + .015) + [0., h_wall - .42*rise / slope_len - .093, 0.]
+                fascia = offset - n_out*.082
+                add_bm_beam(bm_trim_conc, p0 + fascia - u_hat*.32, p1 + fascia + u_hat*.32,
+                            .069, .155, y_base=fascia[1] - .129)
+                add_bm_beam(bm_drain, p0 + offset, p1 + offset, .13, .105, y_base=offset[1] - .05)
+                elbow = p0 + .24*u_hat + offset
+            elif b["has_parapet"] and ei == drain_edge:
+                elbow = p0 + .24*u_hat + n_out*.045 + [0., h_wall + .10, 0.]
+            else:
+                elbow = None
+            if elbow is not None:
+                pipe = p0 + .24*u_hat + n_out*.087
+                add_bm_tube(bm_drain, [elbow, pipe + [0., elbow[1] - .26, 0.], pipe + [0., .29, 0.],
+                                       pipe + n_out*.15 + [0., .14, 0.]], [.061, .053, .053, .058], sides=6)
+                for y in (.54, elbow[1] - .58):
+                    add_bm_box(bm_drain, pipe - .02*n_out + [0., y, 0.],
+                               np.array([.138, .05, .155]), rot_yaw_w=w_yaw)
 
             mid_w = 0.5 * (p0 + p1)
             if (
@@ -1203,60 +1433,53 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
                 canopy_bm = bm_roof_blue if idx % 2 == 1 else bm_roof_silv
                 add_bm_box(canopy_bm, mid_w + n_out * 0.38 + np.array([0.0, 2.42, 0.0]), np.array([min(w_len * 0.76, 6.2), 0.06, 0.75]), rot_yaw_w=w_yaw)
 
-            if b["archetype"] in ("blue_shed", "metal_shed") and h_wall < 3.6:
-                continue
-
-            bake_mode = mode_by_ei.get(ei, "pbr_procedural")
-            if bake_mode == "photo_facade":
-                # Photo-baked facade: NO overlapping procedural black windows! Keep only sparse AC condenser
-                if b["stories"] == 2 and idx % 3 == 1:
-                    ac_c = p0 + u_hat * (w_len * 0.18) + n_out * 0.18 + np.array([0.0, 3.15, 0.0])
-                    add_bm_box(bm_solar_tank, ac_c, np.array([0.74, 0.52, 0.30]), rot_yaw_w=w_yaw)
-                continue
-
-            usable = w_len - 2.0
-            n_bays = max(1, min(5, int(usable // 2.4)))
-            floor_heights = [1.45] if (b["stories"] == 1 or h_wall < 5.0) else [1.45, 3.85]
-            for fi, fy in enumerate(floor_heights):
-                if fy + 0.9 > h_wall:
-                    continue
-                if fi == 0 and wall["role"] == "shopfront":
-                    n_shutters = max(1, min(3, int(usable // 3.2)))
-                    for si in range(n_shutters):
-                        dist_along = 1.0 + ((si + 0.5) / n_shutters) * usable
-                        sc = p0 + u_hat * dist_along + np.array([0.0, 1.22, 0.0])
-                        add_bm_box(bm_shutter, sc + n_out * 0.035, np.array([1.95, 2.38, 0.07]), rot_yaw_w=w_yaw)
-                        add_bm_box(bm_win_frame, sc + n_out * 0.055 + np.array([0.0, 1.22, 0.0]), np.array([2.1, 0.10, 0.11]), rot_yaw_w=w_yaw)
+            for bay, op in enumerate(apertures):
+                opening_counts[op.kind] += 1
+                foot = p0 + u_hat * op.x
+                center = foot + [0., op.bottom + op.height / 2, 0.]
+                add_casing(bm_win_frame, center, u_hat, n_out, op)
+                panel = center - n_out * (op.depth - .027)
+                size = np.array([op.width - .02, op.height - .02, .055])
+                if op.kind == "shutter":
+                    add_bm_box(bm_shutter, panel, size, rot_yaw_w=w_yaw)
+                    add_bm_box(bm_stoop, foot, np.array([op.width + .08, .10, .36]), rot_yaw_w=w_yaw)
+                elif op.kind == "door":
+                    add_bm_box(bm_doors[(idx + bay) % 2], panel, size, rot_yaw_w=w_yaw)
+                    add_bm_box(bm_win_glass, panel + .044*n_out + [0., .41, 0.],
+                               np.array([op.width - .33, .58, .035]), rot_yaw_w=w_yaw, uv_layer=uv_win_glass)
+                    add_bm_box(bm_steel, panel + .067*n_out + u_hat*(op.width*.33),
+                               np.array([.047, .23, .085]), rot_yaw_w=w_yaw)
+                    add_bm_box(bm_stoop, foot + n_out*.135 + [0., .052, 0.],
+                               np.array([op.width + .34, .16, .65]), rot_yaw_w=w_yaw)
+                    if h_wall > 2.85:
+                        add_bm_box(bm_stoop, foot + n_out*.31 + [0., 2.41, 0.],
+                                   np.array([op.width + .5, .105, .64]), rot_yaw_w=w_yaw)
                 else:
-                    for bi in range(n_bays):
-                        frac = (bi + 0.5) / n_bays if n_bays > 1 else 0.5
-                        dist_along = 1.0 + frac * usable
-                        wc = p0 + u_hat * dist_along + np.array([0.0, fy, 0.0])
-                        win_w = 1.38 if w_len > 7.0 else 1.08
-                        win_h = 1.34
-                        q = (idx * 7 + ei * 3 + fi * 5 + bi) % 4
-                        qx, qy = (q % 2) * 0.5, (q // 2) * 0.5
-                        add_bm_box(
-                            bm_win_glass,
-                            wc + n_out * 0.025,
-                            np.array([win_w, win_h, 0.04]),
-                            rot_yaw_w=w_yaw,
-                            uv_layer=uv_win_glass,
-                            uv_rect=(qx + 0.008, qy + 0.008, qx + 0.492, qy + 0.492),
-                            flip_u=((idx + bi) % 2 == 1),
-                        )
-                        add_bm_box(bm_win_frame, wc + n_out * 0.045 + u_hat * (-win_w * 0.5), np.array([0.06, win_h + 0.06, 0.055]), rot_yaw_w=w_yaw)
-                        add_bm_box(bm_win_frame, wc + n_out * 0.045 + u_hat * (win_w * 0.5), np.array([0.06, win_h + 0.06, 0.055]), rot_yaw_w=w_yaw)
-                        add_bm_box(bm_trim_conc, wc + n_out * 0.065 + np.array([0.0, -win_h * 0.5 - 0.05, 0.0]), np.array([win_w + 0.22, 0.08, 0.13]), rot_yaw_w=w_yaw)
-                        add_bm_box(bm_trim_conc, wc + n_out * 0.055 + np.array([0.0, win_h * 0.5 + 0.05, 0.0]), np.array([win_w + 0.22, 0.08, 0.10]), rot_yaw_w=w_yaw)
-                        if fi == 1 and bi == 0 and idx % 3 == 1:
-                            ac_c = wc + u_hat * (win_w * 0.5 + 0.55) + n_out * 0.18 + np.array([0.0, -0.35, 0.0])
-                            add_bm_box(bm_solar_tank, ac_c, np.array([0.74, 0.52, 0.30]), rot_yaw_w=w_yaw)
+                    q = (idx * 7 + ei * 3 + bay) % 4
+                    qx, qy = (q % 2) * .5, (q // 2) * .5
+                    add_bm_box(bm_win_glass, panel, size, rot_yaw_w=w_yaw, uv_layer=uv_win_glass,
+                               uv_rect=(qx+.008, qy+.008, qx+.492, qy+.492), flip_u=(idx + bay) % 2 == 1)
+                    if op.width > 1.25:
+                        add_bm_box(bm_win_frame, center - n_out * .065, np.array([.053, op.height-.06, .064]),
+                                   rot_yaw_w=w_yaw)
+                    add_bm_box(bm_trim_conc, foot + n_out*.045 + [0., op.bottom - .044, 0.],
+                               np.array([op.width + .19, .084, .25]), rot_yaw_w=w_yaw)
+        bmesh.ops.recalc_face_normals(shell, faces=shell.faces)
+        if any(not edge.is_manifold for edge in shell.edges):
+            raise RuntimeError(f"Open edges after adding doors/windows: {b['id']}")
+        shell.to_mesh(house.data)
+        shell.free()
+        house["inferred_openings"] = opening_counts
 
     finalize_bmesh_object("Detail_Window_Glass", bm_win_glass, mat_window_glass, col_details, skip_auto_uv=True) if len(bm_win_glass.verts) else bm_win_glass.free()
     finalize_bmesh_object("Detail_ShopSign_Red", bm_sign_red, mat_sign_red, col_details, skip_auto_uv=True) if len(bm_sign_red.verts) else bm_sign_red.free()
     finalize_bmesh_object("Detail_ShopSign_Blue", bm_sign_blue, mat_sign_blue, col_details, skip_auto_uv=True) if len(bm_sign_blue.verts) else bm_sign_blue.free()
     detail_specs = [
+        ("Detail_Door_Wood", bm_doors[0], make_pbr_material("Door_Walnut", base_color=(.14, .066, .035, 1.))),
+        ("Detail_Door_Painted", bm_doors[1], make_pbr_material("Door_Pine", base_color=(.024, .064, .061, 1.))),
+        ("Detail_Steps_and_Door_Hoods", bm_stoop, mat_concrete),
+        ("Detail_Chimney_Stacks", bm_chimney, mat_brick),
+        ("Detail_Gutters_and_Downpipes", bm_drain, mat_steel),
         ("Detail_Concrete_Trim", bm_trim_conc, mat_concrete),
         ("Detail_Brick_Plinth", bm_trim_brick, mat_brick),
         ("Detail_Window_Frame", bm_win_frame, mat_window_frame),
@@ -1304,9 +1527,10 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
     bm_car_hl = bmesh.new()
     bm_car_tl = bmesh.new()
     cars_by_paint: dict[str, bmesh.types.BMesh] = {k: bmesh.new() for k in car_mats}
-    for car in spec["parked_cars"]:
+    for index, car in enumerate(spec["parked_cars"]):
         cx, cz = car["xz"]
-        add_bm_sedan(cars_by_paint[car["paint"]], bm_car_glass, bm_car_wheels, bm_car_trim, bm_car_hl, bm_car_tl, np.array([cx, 0.0, cz], dtype=np.float64), float(car["yaw_rad"]))
+        add_bm_sedan(cars_by_paint[car["paint"]], bm_car_glass, bm_car_wheels, bm_car_trim, bm_car_hl, bm_car_tl,
+                     np.array([cx, 0.0, cz], dtype=np.float64), float(car["yaw_rad"]), estate=index % 4 == 1)
     for tri in spec.get("tricycles", []):
         cx, cz = tri["xz"]
         yaw = float(tri["yaw_rad"])
@@ -1318,13 +1542,20 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
     for bp in spec.get("brick_piles", []):
         add_bm_box(bm_brick_piles, np.array([bp["xz"][0], 0.42, bp["xz"][1]]), np.array([1.45, 0.84, 0.95]), rot_yaw_w=float(bp["yaw_rad"]))
 
-    for paint, c_bm in cars_by_paint.items():
-        finalize_bmesh_object(f"Parked_Cars_{paint}", c_bm, car_mats[paint], col_props, smooth=True) if len(c_bm.verts) else c_bm.free()
-    finalize_bmesh_object("Parked_Cars_Glass", bm_car_glass, mat_car_glass, col_props, smooth=True) if len(bm_car_glass.verts) else bm_car_glass.free()
-    finalize_bmesh_object("Parked_Cars_Wheels", bm_car_wheels, mat_tire, col_props, smooth=True) if len(bm_car_wheels.verts) else bm_car_wheels.free()
-    finalize_bmesh_object("Parked_Cars_Trim", bm_car_trim, mat_window_frame, col_props) if len(bm_car_trim.verts) else bm_car_trim.free()
-    finalize_bmesh_object("Parked_Cars_Headlights", bm_car_hl, mat_car_headlight, col_props) if len(bm_car_hl.verts) else bm_car_hl.free()
-    finalize_bmesh_object("Parked_Cars_Taillights", bm_car_tl, mat_car_taillight, col_props) if len(bm_car_tl.verts) else bm_car_tl.free()
+    # Both sides of the single-surface alloy spokes must survive glTF culling.
+    car_alloy = make_pbr_material("Car_Alloy", base_color=(.54, .56, .60, 1.), metallic=.58,
+                                  roughness=.29, double_sided=True)
+    # Planar windscreens need hard edges. These materials have no texture maps.
+    for suffix, group, material in [
+        *((paint, bm, car_mats[paint]) for paint, bm in cars_by_paint.items()),
+        ("Glass", bm_car_glass, mat_car_glass), ("Wheels", bm_car_wheels, mat_tire),
+        ("Trim", bm_car_trim, car_alloy), ("Headlights", bm_car_hl, mat_car_headlight),
+        ("Taillights", bm_car_tl, mat_car_taillight),
+    ]:
+        if len(group.verts):
+            finalize_bmesh_object(f"Parked_Cars_{suffix}", group, material, col_props, skip_auto_uv=True)
+        else:
+            group.free()
     finalize_bmesh_object("Courtyard_Brick_Piles", bm_brick_piles, mat_brick, col_props) if len(bm_brick_piles.verts) else bm_brick_piles.free()
 
     # 10. COL_Foliage: split North vs South of road centerline so no merged bbox straddles the road
@@ -1347,61 +1578,129 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
     uv_broad = {k: bm.loops.layers.uv.new("UVMap") for k, bm in bm_broad.items()}
     bm_shrub = {"North": bmesh.new(), "South": bmesh.new()}
     uv_shrub = {k: bm.loops.layers.uv.new("UVMap") for k, bm in bm_shrub.items()}
-    rng_tree = random.Random(202607)
+    bm_canopy = {"North": bmesh.new(), "South": bmesh.new()}
+    uv_canopy = {k: bm.loops.layers.uv.new("UVMap") for k, bm in bm_canopy.items()}
+    # A continuous, closed crown catches light, occludes background and casts
+    # shadows in every direction. The outer sprigs just break up its contour.
+    mat_canopy = make_pbr_material(
+        "Tree_Crown_Interior", roughness=.89, specular=.10,
+        albedo_path=fol["leaf_broadleaf"]["rgba"], normal_path=fol["leaf_broadleaf"]["normal"],
+        normal_strength=.52,
+    )
 
-    for tr in spec["trees"]:
+    # Legacy site plans contain tree centres but did not account for crown
+    # width. Clip to actual footprint edges; do not move the measured trunk.
+    barriers = [np.asarray(b["footprint_xz"]) for b in spec["buildings"]]
+    barriers.extend(np.asarray(spec[k]) for k in ("road_polygon_xz", "road_apron_polygon_xz") if spec.get(k))
+    if barriers:
+        starts = np.vstack(barriers)
+        vectors = np.vstack([np.roll(poly, -1, axis=0) for poly in barriers]) - starts
+        squared = np.maximum((vectors * vectors).sum(axis=1), 1e-10)
+        envelopes = [(poly.min(0), poly.max(0), poly) for poly in barriers]
+
+    def safe_plants(plants):
+        from blender_bridge_addon import point_in_polygon_2d
+        for plant in plants:
+            radius = float(plant.get("radius_m", .65*plant["height_m"]))
+            if barriers:
+                x, z = plant["xz"]
+                if any(lo[0] <= x <= hi[0] and lo[1] <= z <= hi[1] and point_in_polygon_2d(x, z, poly)
+                       for lo, hi, poly in envelopes):
+                    continue
+                delta = np.array([x, z]) - starts
+                t = np.clip((delta*vectors).sum(axis=1) / squared, 0., 1.)
+                clearance = np.linalg.norm(delta - vectors*t[:, None], axis=1).min()
+                radius = min(radius, float(clearance) - .08)
+            if radius > .30:
+                yield {**plant, "radius_m": radius}
+
+    def add_crown(plant, kind, leaves, leaf_uv):
+        x, z = plant["xz"]
+        h = float(plant["height_m"])
+        r = float(plant.get("radius_m", .65*h))
+        rng = random.Random(f"{x:.3f}/{z:.3f}/{kind}")
+        side = _side_key(x, z)
+        shrub = kind == "shrub"
+        poplar = kind == "poplar"
+        base = 0. if shrub else h * (.22 if poplar else .32)
+        length = h - base
+        bm, uv = bm_canopy[side], uv_canopy[side]
+        sides = 6 if shrub else 8
+        phase = rng.random() * math.tau
+        bottom = bm.verts.new(world_to_blender((x, base, z)))
+        tip = bm.verts.new(world_to_blender((x + rng.uniform(-.14, .14)*r, h, z + rng.uniform(-.14, .14)*r)))
+        rings = []
+        for layer, y in enumerate((.25, .72)):
+            ring = []
+            for i in range(sides):
+                angle = phase + (i + layer*.33) * math.tau / sides
+                reach = r * rng.uniform(.62, .89)
+                if poplar and layer:
+                    reach *= .8
+                point = (x + reach*math.cos(angle), base + length*(y + rng.uniform(-.10, .10)), z + reach*math.sin(angle))
+                ring.append(bm.verts.new(world_to_blender(point)))
+            rings.append(ring)
+        a, b = rings
+        for i in range(sides):
+            j = (i + 1) % sides
+            for indices, coords in (
+                ((bottom, a[i], a[j]), ((.50, .34), (.35, .65), (.65, .65))),
+                ((a[j], a[i], b[i], b[j]), ((.65, .32), (.35, .32), (.35, .68), (.65, .68))),
+                ((b[j], b[i], tip), ((.65, .35), (.35, .35), (.50, .66))),
+            ):
+                f = bm.faces.new(indices)
+                for loop, coord in zip(f.loops, coords):
+                    loop[uv].uv = coord
+
+        # Distribute sprigs around the hull, including an upward-facing cap.
+        # The base and radius bounds keep foliage out of streets and roofs.
+        count = 5 if shrub else (10 if poplar else 15)
+        for i in range(count):
+            angle = phase + 2.399963 * i
+            t = (i + .5) / count
+            reach = r * math.sin(math.pi * t) ** .5 * rng.uniform(.53, .74)
+            center = np.array([x+math.sin(angle)*reach, base+t*length, z+math.cos(angle)*reach])
+            start = len(leaves.verts)
+            add_bm_leaf_card(
+                leaves, leaf_uv, center, r*rng.uniform(.95, 1.36), min(1.4*r, length*.75),
+                yaw=angle, pitch=-1.28*(2.*t-1.), roll=rng.uniform(-.55, .55),
+            )
+            leaves.verts.ensure_lookup_table()
+            for j in range(start, len(leaves.verts)):
+                co = leaves.verts[j].co
+                dx, dz = co.x - x, -co.y - z
+                scale = max(1., math.hypot(dx, dz)/r)
+                co.x, co.y = x + dx/scale, -z - dz/scale
+                co.z = max(base, min(h, co.z))
+
+    for tr in safe_plants(spec["trees"]):
         tx, tz = tr["xz"]
         th = float(tr["height_m"])
         trad = float(tr["radius_m"])
         species = tr.get("species", "broadleaf")
         side_k = _side_key(tx, tz)
         base_p = np.array([tx, 0.0, tz], dtype=np.float64)
+        rng_tree = random.Random(tr.get("id", f"{tx:.3f}/{tz:.3f}"))
+        thickness = min(.22, th * .024)
 
         if species == "poplar":
-            add_bm_tube(bm_trunks[side_k], [base_p, base_p + np.array([0.0, th * 0.45, 0.0]), base_p + np.array([0.0, th * 0.85, 0.0])], [0.22, 0.14, 0.06], sides=6)
-            n_cards = 16
-            for ci in range(n_cards):
-                y_frac = 0.28 + 0.64 * (ci / (n_cards - 1))
-                taper = math.sin(math.pi * ((y_frac - 0.22) / 0.78)) ** 0.55
-                r_off = rng_tree.uniform(0.0, trad * 0.55 * taper)
-                ang = rng_tree.uniform(0.0, math.tau)
-                c_pos = np.array([tx + math.cos(ang) * r_off, th * y_frac, tz + math.sin(ang) * r_off], dtype=np.float64)
-                cw = trad * rng_tree.uniform(1.35, 1.85) * max(0.55, taper)
-                ch = cw * rng_tree.uniform(1.1, 1.35)
-                add_bm_leaf_card(
-                    bm_poplar[side_k], uv_poplar[side_k], c_pos, cw, ch,
-                    yaw=rng_tree.uniform(0.0, math.tau), pitch=rng_tree.uniform(-0.45, 0.45), roll=rng_tree.uniform(-0.35, 0.35),
-                )
+            add_bm_tube(bm_trunks[side_k], [base_p, base_p + np.array([.04, th * 0.42, 0.0])],
+                        [thickness, thickness*.48], sides=6)
+            add_crown(tr, species, bm_poplar[side_k], uv_poplar[side_k])
         else:
             fork_h = th * 0.38
-            add_bm_tube(bm_trunks[side_k], [base_p, base_p + np.array([rng_tree.uniform(-0.08, 0.08), fork_h * 0.5, 0.0]), base_p + np.array([0.0, fork_h, 0.0])], [0.19, 0.13, 0.09], sides=6)
+            add_bm_tube(bm_trunks[side_k], [base_p, base_p + np.array([rng_tree.uniform(-0.04, 0.04), fork_h * 0.5, 0.0]), base_p + np.array([0.0, fork_h, 0.0])], [thickness, .72*thickness, .50*thickness], sides=6)
             for bi in range(3):
                 ang = bi * math.tau / 3.0 + rng_tree.uniform(-0.35, 0.35)
                 limb_tip = base_p + np.array([math.cos(ang) * trad * 0.6, th * rng_tree.uniform(0.68, 0.84), math.sin(ang) * trad * 0.6])
-                add_bm_tube(bm_trunks[side_k], [base_p + np.array([0.0, fork_h * 0.9, 0.0]), limb_tip], [0.075, 0.035], sides=5)
-            n_cards = 22
-            for ci in range(n_cards):
-                ang = rng_tree.uniform(0.0, math.tau)
-                r_off = math.sqrt(rng_tree.random()) * trad * 0.72
-                cy_h = th * rng_tree.uniform(0.46, 0.90)
-                c_pos = np.array([tx + math.cos(ang) * r_off, cy_h, tz + math.sin(ang) * r_off], dtype=np.float64)
-                cw = trad * rng_tree.uniform(0.95, 1.45)
-                add_bm_leaf_card(
-                    bm_broad[side_k], uv_broad[side_k], c_pos, cw, cw * rng_tree.uniform(0.92, 1.15),
-                    yaw=rng_tree.uniform(0.0, math.tau), pitch=rng_tree.uniform(-0.65, 0.65), roll=rng_tree.uniform(-0.5, 0.5),
-                )
+                add_bm_tube(bm_trunks[side_k], [base_p + np.array([0.0, fork_h * 0.72, 0.0]), limb_tip],
+                            [.41*thickness, .16*thickness], sides=4)
+            add_crown(tr, species, bm_broad[side_k], uv_broad[side_k])
 
-    for sh in spec.get("shrubs", []):
+    for sh in safe_plants(spec.get("shrubs", [])):
         sx, sz = sh["xz"]
-        sh_h = float(sh["height_m"])
         side_k = _side_key(sx, sz)
-        for si in range(5):
-            add_bm_leaf_card(
-                bm_shrub[side_k], uv_shrub[side_k],
-                np.array([sx + rng_tree.uniform(-0.3, 0.3), sh_h * 0.5, sz + rng_tree.uniform(-0.3, 0.3)]),
-                sh_h * 1.45, sh_h * 1.15,
-                yaw=(si * math.pi / 5.0) + rng_tree.uniform(-0.2, 0.2), pitch=rng_tree.uniform(-0.4, 0.4), roll=0.0,
-            )
+        add_crown(sh, "shrub", bm_shrub[side_k], uv_shrub[side_k])
 
     for side_k in ("North", "South"):
         if len(bm_trunks[side_k].verts) > 0:
@@ -1410,6 +1709,7 @@ def build_village(spec_path: Path, blend_out: Path) -> dict[str, Any]:
         else:
             bm_trunks[side_k].free()
         for label_f, fbm_dict, fmat in (
+            ("Crown_Volumes", bm_canopy, mat_canopy),
             ("Poplar_Leaves", bm_poplar, mat_leaf_poplar),
             ("Broadleaf_Leaves", bm_broad, mat_leaf_broadleaf),
             ("Shrubs", bm_shrub, mat_shrub),

@@ -4,6 +4,36 @@
 
 补充照片未覆盖的区域时，先完成屋檐轮廓和相机标定，再从工作台打开 **补充视角**。真实多图填写在 `views`，模型旋转生成图填写在 `supplements`。[旋转机位流程](ROTATED_VIEWS.md) · [视角 API 与 MCP 工具](ORBIT_API.md)
 
+## 航拍照片的自动建模与效果检查
+
+可先看[两轮建模的同机位对比与检查清单](RECONSTRUCTION_360.md)，了解车辆、门窗和背面材质分别如何处理，以及哪些结果仍需实拍验证。
+
+已有的场景文件需要重新构建才会包含新的几何和材质。浏览器的标定入口仍使用下面的手工轮廓和控制点流程。它会逐像素检查建筑遮挡，并在斜面贴图偏移较大时加密整栋建筑的网格。新图没有深度缓存也能使用。
+
+要生成可从任意方向查看的建筑、树木和街道，使用本地 Blender 流程。需要 Blender 4.5、项目的 Python 建模环境、已缓存的 Depth Anything 3 深度估计模型和材质库。以下命令在项目根目录运行。换图时修改照片路径、编号和名称，同编号会覆盖之前的输出。
+
+```sh
+python tools/blender_village/reconstruct_from_photo.py --photo assets/scene_sources/uk_houses_drone.png --code UK_VILLAGE_HD --label "英伦街区 · 360° 实体重建" --residential-storeys 2
+```
+
+结果写入 `assets/scene_meshes/`，用 `/?route=blender&scene=UK_VILLAGE_HD` 打开。示例中能看到两层住宅，因此给较大的坡顶住宅指定了两层的估算依据。换成楼层不明确或混合高度的照片时，请去掉 `--residential-storeys 2`。自动流程沿连续屋面拟合建筑，遇到相交的建筑优先裁剪边缘。屋顶横截面不足以确定坡度时，程序会估算屋脊高度。
+
+- 新导出的 Blender 模型只保存相机和固定材质。「原图视角」返回拍摄机位，左右侧面分别转动 90°，背面转动 180°。模型不随视角切换照片。主建筑上的门窗洞有进深，窗框、雨水管、轮胎和树冠为独立几何。已识别的物体范围会从自动地面取色中排除，用相邻草地和铺装估算缺失部分。
+- 两张内置示例的车辆检测框按图片像素匹配，存放在 `tools/blender_village/vehicle_observations.json`。新照片可以使用本地缓存的 GroundingDINO，或将 `SCENE_VEHICLE_MODEL` 指向本地模型目录。没有检测模型时采用高度和颜色筛选，可能漏检。车辆上限为 64 辆，检测数可以高于最终落位数量。车身类型、遮挡立面和门窗分布是估算，实测尺寸及背面需要更多现场资料核验。
+- 默认输出目录 `artifacts/generalization_test/<小写编号>/qc/` 中的参考、街道和背面渲染均来自 Blender。评估时还应检查不同角度下的轮廓、遮挡和投影阴影，亮度相似度只能代表单个机位的画面差异。
+
+可在同一份 Blender 场景上输出间隔 15° 的 24 张检查图。以下命令使用 Blender 命令行的后台模式，`blender` 也可替换为本机可执行文件路径。
+
+```sh
+blender --background --factory-startup artifacts/generalization_test/uk_village_hd/village_master.blend --python-exit-code 1 --python tools/blender_village/render_inspection.py -- --spec artifacts/generalization_test/uk_village_hd/village_spec.json --output artifacts/generalization_test/uk_village_hd/orbit --count 24 --samples 16
+```
+
+### 保留本地示例的环绕预览
+
+若要同时生成浏览器预览，英伦街区示例可在上面的建模命令加上 `--out-dir artifacts/orbit360/estate`，并将渲染命令里的三处 `artifacts/generalization_test/uk_village_hd` 都换为 `artifacts/orbit360/estate`。村庄示例对应 `artifacts/orbit360/village`。各目录只用于对应的示例，以便预览页能打开正确的三维场景。
+
+在 `npm run build` 时，前端会检查上述目录里的 `orbit/views.json` 和 24 张间隔 15° 的图片。只要有一组完整，就会生成 `/360/index.html`，有 `qc/07_street_level.png` 时还会提供街道近景。缺少渲染图时仍能构建工作台。预览只复制指定的图片，完整模型需在工作台里打开。重新构建会清空 `web/`，请将原始输出保存在 `artifacts/` 下。
+
 ## 选用哪种输入
 
 | 手头的资料 | 操作 | 可以检查什么 |

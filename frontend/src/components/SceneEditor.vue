@@ -312,10 +312,16 @@ const PHOTO_GRADE_SHADER = {
   `,
 };
 
+function usePostProcessing(): boolean {
+  // OutputPass tone maps the whole frame, including photographed materials
+  // with toneMapped=false. Direct rendering keeps AgX on just the lit surfaces.
+  return lightingMode.value !== "match_object" &&
+    !(lightingMode.value === "splat_hybrid" && sceneSplat && hasSplat.value);
+}
+
 function renderFrame(activeCam: THREE.PerspectiveCamera): void {
   if (!scene || !renderer) return;
-  const splatMode = lightingMode.value === "splat_hybrid" && !!sceneSplat && hasSplat.value;
-  if (splatMode || !composer) {
+  if (!usePostProcessing() || !composer) {
     renderer.render(scene, activeCam);
     return;
   }
@@ -336,7 +342,8 @@ type PhotoCalibration = {
   radius: number;
   bounds: THREE.Box3;
 };
-let sceneCamera: { position: number[]; target: number[]; fov: number; calibration?: PhotoCalibration } | null = null;
+let sceneCamera: { position: number[]; target: number[]; fov: number; calibration?: PhotoCalibration;
+  reference?: Pick<PhotoCalibration, "size" | "principal" | "up" | "focalRatio"> } | null = null;
 let matchPhoto = false;
 let orbitCalibration: OrbitCamera | undefined;
 const requestedView = ref<string>();
@@ -358,11 +365,17 @@ function alignOrbitUp(captureRoll = false): void {
 
 function updateViewportProjection(): void {
   if (!camera) return;
+  // Preserve centimetre-scale road layers in the depth buffer at survey
+  // altitude, restoring the short near plane for street-level inspection.
+  camera.near = aerialNearPlane();
   camera.updateProjectionMatrix();
-  const cal = matchPhoto && (orbitCalibration || sceneCamera?.calibration);
+  const cal = matchPhoto && (orbitCalibration || sceneCamera?.calibration || sceneCamera?.reference || photoProjectors?.reference);
   if (!cal) return;
   const ratio = cal.size[0] / cal.size[1];
-  const fit = Math.min(1, camera.aspect / ratio);
+  // Fill the main viewport without exposing unobserved strips at the image
+  // boundary. The calibration editor still needs every source pixel visible.
+  const cover = (loadedMeta.value.projectedPbr || sceneCamera?.reference) && !orbitCalibration && currentRoute.value === "blender";
+  const fit = cover ? Math.max(1, camera.aspect / ratio) : Math.min(1, camera.aspect / ratio);
   const m = camera.projectionMatrix.elements;
   m[0] *= cal.focalRatio * fit;
   m[5] *= fit;
@@ -371,8 +384,13 @@ function updateViewportProjection(): void {
   camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
 }
 
+function aerialNearPlane(): number {
+  if (!camera || !(loadedMeta.value.projectedPbr || loadedMeta.value.modeledObjects)) return 0.1;
+  return THREE.MathUtils.clamp(camera.position.y * .01, .1, 5);
+}
+
 const litMaterials = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>();
-const unlitMaterials = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>();
+const photoMaterials = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>();
 const pointerStart = new THREE.Vector2();
 let shadowRadius = 120;
 
@@ -474,7 +492,12 @@ function updateSkyAndEnvironment(): void {
       earthGeo.dispose();
       earthMat.dispose();
     }
-    scene.environmentIntensity = lightingMode.value === "match_object" ? 0.14 : lighting.intensity < 1.3 ? 0.55 : 0.92;
+    scene.environmentIntensity =
+      lightingMode.value === "match_object" && !loadedMeta.value.projectedPbr
+        ? 0.14
+        : lighting.intensity < 1.3
+          ? 0.55
+          : loadedMeta.value.modeledObjects ? 0.26 : loadedMeta.value.projectedPbr ? 0.19 : 0.92;
   }
 }
 
@@ -497,9 +520,10 @@ function applyLighting(): void {
     renderer.toneMappingExposure = splatMode ? 1.08 : 0.94;
   }
   updateSkyAndEnvironment();
-  const envUnlit = lightingMode.value === "match_object";
-  if (gtaoPass) gtaoPass.enabled = !splatMode && !envUnlit;
-  if (photoGradePass) photoGradePass.enabled = !splatMode && !envUnlit;
+  const matchObject = lightingMode.value === "match_object";
+  const envUnlit = matchObject && !loadedMeta.value.projectedPbr;
+  if (gtaoPass) gtaoPass.enabled = usePostProcessing();
+  if (photoGradePass) photoGradePass.enabled = usePostProcessing();
   ambientLight.intensity = lighting.ambient;
   if (hemisphere) hemisphere.intensity = Math.max(0.06, lighting.ambient * 0.85);
   if (sceneBase) {
@@ -514,25 +538,36 @@ function applyLighting(): void {
         mesh.castShadow = false;
         mesh.renderOrder = 20;
       } else {
-        if (envUnlit && !unlitMaterials.has(mesh)) {
+        if (matchObject && !photoMaterials.has(mesh)) {
           const originals = litMaterials.get(mesh)!;
           let receiver: THREE.Object3D | null = mesh;
           while (receiver && receiver.userData.photo_projectors !== false) receiver = receiver.parent;
           const convert = (mat: THREE.Material) => {
+            const projectable = !receiver && !mat.transparent;
+            if (loadedMeta.value.projectedPbr && photoProjectors) {
+              return projectable ? photoProjectors.projectedPBR(mat) : mat;
+            }
             const source = mat as THREE.MeshStandardMaterial;
             const material = new THREE.MeshBasicMaterial({
               map: source.map || null,
               color: source.color || 0xffffff,
               vertexColors: source.vertexColors,
               side: source.side,
+              alphaMap: source.alphaMap ?? null,
+              alphaTest: source.alphaTest,
+              alphaToCoverage: source.alphaToCoverage,
+              transparent: source.transparent,
+              opacity: source.opacity,
+              depthTest: source.depthTest,
+              depthWrite: source.depthWrite,
               toneMapped: !originalColors,
             });
-            if (!receiver) photoProjectors?.bind(material);
+            if (projectable && !mat.alphaTest) photoProjectors?.bind(material);
             return material;
           };
-          unlitMaterials.set(mesh, Array.isArray(originals) ? originals.map(convert) : convert(originals));
+          photoMaterials.set(mesh, Array.isArray(originals) ? originals.map(convert) : convert(originals));
         }
-        mesh.material = (envUnlit ? unlitMaterials : litMaterials).get(mesh)!;
+        mesh.material = (matchObject ? photoMaterials : litMaterials).get(mesh)!;
         mesh.renderOrder = 0;
         mesh.receiveShadow = !envUnlit;
         mesh.castShadow = shouldCastSceneShadow(mesh.name);
@@ -595,11 +630,11 @@ function disposeObject(root: THREE.Object3D): void {
     if (!mesh.isMesh) return;
     mesh.geometry?.dispose();
     const materials = new Set(
-      [mesh.material, litMaterials.get(mesh), unlitMaterials.get(mesh)].flat().filter(Boolean) as THREE.Material[],
+      [mesh.material, litMaterials.get(mesh), photoMaterials.get(mesh)].flat().filter(Boolean) as THREE.Material[],
     );
     for (const material of materials) {
       if (material === shadowCatcherMat) continue;
-      for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap"] as const) {
+      for (const key of ["map", "alphaMap", "normalMap", "roughnessMap", "metalnessMap", "aoMap"] as const) {
         const texture = (material as THREE.MeshStandardMaterial)[key];
         texture?.dispose();
       }
@@ -734,7 +769,8 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
   try {
     const gltf = await new GLTFLoader().loadAsync(mesh.url);
     const root = gltf.scene;
-    const nextProjectors = await readPhotoProjectors(gltf.parser, root.userData.photo_projectors);
+    const maxAniso = Math.min(16, renderer?.capabilities.getMaxAnisotropy() || 1);
+    const nextProjectors = await readPhotoProjectors(gltf.parser, root.userData.photo_projectors, maxAniso);
     if (scene !== targetScene || myLoadSeq !== sceneLoadSeq) {
       nextProjectors?.dispose();
       disposeObject(root);
@@ -755,7 +791,6 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
       disposeObject(sceneBase);
       sceneBase = null;
     }
-    const maxAniso = Math.min(16, renderer?.capabilities.getMaxAnisotropy() || 1);
     root.traverse((child) => {
       const m = child as THREE.Mesh;
       if (m.isMesh) {
@@ -786,6 +821,8 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
     activeSceneCode.value = mesh.code;
     sceneTextureName.value = `scene:${mesh.code}`;
     loadedMeta.value = {
+      modeledObjects: root.userData.modeled_objects,
+      projectedPbr: mesh.kind === "photo_completed_village" && !!photoProjectors,
       buildingCount: Number(root.userData.building_count) || undefined,
       referenceImageUrl:
         typeof root.userData.reference_image_url === "string" ? root.userData.reference_image_url : undefined,
@@ -824,10 +861,19 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
         radius: Math.max(1, fit.getSize(new THREE.Vector3()).length() / 2),
       };
     }
+    if (loadedMeta.value.modeledObjects && root.userData.reference_size) {
+      const meta = root.userData;
+      sceneCamera.reference = { size: meta.reference_size, up: meta.camera_up,
+        principal: meta.principal, focalRatio: meta.focal_ratio };
+    }
+    if (loadedMeta.value.projectedPbr && photoProjectors) {
+      sceneCamera.fov = photoProjectors.reference.fov;
+    }
     photoProjectors?.center.copy(sceneCamera.calibration?.center || new THREE.Vector3().fromArray(sceneCamera.target));
     if (orbit && camera) {
       const radius = sceneCamera.calibration?.radius;
-      const distance = new THREE.Vector3().fromArray(sceneCamera.position).distanceTo(center);
+      const distance = new THREE.Vector3().fromArray(sceneCamera.position).distanceTo(
+        loadedMeta.value.modeledObjects ? new THREE.Vector3().fromArray(sceneCamera.target) : center);
       orbit.minDistance = radius ? Math.min(5, radius / 5) : 5;
       const halfFov = THREE.MathUtils.degToRad(sceneCamera.fov / 2);
       orbit.maxDistance = radius
@@ -835,8 +881,14 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
         : 650;
       camera.far = Math.max(2400, orbit.maxDistance * 2, orbit.maxDistance + size.length());
       if (scene.fog instanceof THREE.Fog) {
-        scene.fog.near = radius ? Math.max(175, 3 * radius) : 175;
-        scene.fog.far = radius ? Math.max(620, orbit.maxDistance + 2.5 * radius) : 620;
+        if (loadedMeta.value.modeledObjects) {
+          // Keep the buildings clear and soften the inferred outskirts at survey altitude.
+          scene.fog.near = Math.max(45, distance * 0.91);
+          scene.fog.far = scene.fog.near + 625;
+        } else {
+          scene.fog.near = radius ? Math.max(175, 3 * radius) : 175;
+          scene.fog.far = radius ? Math.max(620, orbit.maxDistance + 2.5 * radius) : 620;
+        }
       }
     }
     if (gridHelper) gridHelper.visible = false;
@@ -944,19 +996,35 @@ function showOrbitCamera(pose: OrbitCamera): void {
   orbit.update();
 }
 
-function cameraView(view: "photo" | "back" | "top" | "focus"): void {
+function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus"): void {
   if (!camera || !orbit) return;
   stopCameraMotion();
   orbitCalibration = undefined;
   const target = new THREE.Vector3().fromArray(sceneCamera?.target || [0, 1, 0]);
   const cal = sceneCamera?.calibration;
-  matchPhoto = view === "photo" && !!cal;
+  const photo = cal || sceneCamera?.reference || (loadedMeta.value.projectedPbr ? photoProjectors?.reference : undefined);
+  autoOrbit.value = false;
+  orbit.autoRotate = false;
+  matchPhoto = view === "photo" && !!photo;
   if (cal && (view === "back" || view === "top")) target.copy(cal.center);
   if (view === "photo") {
     camera.position.fromArray(sceneCamera?.position || [25, 25, 30]);
     camera.fov = sceneCamera?.fov || 45;
+  } else if ((view === "left" || view === "right") && sceneCamera) {
+    const offset = new THREE.Vector3().fromArray(sceneCamera.position).sub(target);
+    if (Math.hypot(offset.x, offset.z) < 1) offset.set(0, .55, 1).setLength(Math.max(20, offset.length()));
+    offset.applyAxisAngle(worldUp, view === "left" ? -Math.PI/2 : Math.PI/2);
+    camera.position.copy(target).add(offset);
+    camera.fov = sceneCamera.fov;
   } else if (view === "back" || view === "top") {
     const offset = view === "back" ? new THREE.Vector3(-45, 48, -85) : new THREE.Vector3(0, 155, 0.001);
+    if ((loadedMeta.value.projectedPbr || loadedMeta.value.modeledObjects) && sceneCamera) {
+      // A fixed 100 m orbit crops most of a high-altitude aerial survey.
+      const front = new THREE.Vector3().fromArray(sceneCamera.position).sub(target);
+      camera.fov = sceneCamera.fov;
+      if (view === "back") offset.set(-front.x, front.y, -front.z);
+      else offset.setLength(front.length() * 1.15);
+    }
     if (cal) {
       if (view === "back" && sceneCamera) {
         const front = new THREE.Vector3()
@@ -987,7 +1055,7 @@ function cameraView(view: "photo" | "back" | "top" | "focus"): void {
     camera.position.copy(target).add(new THREE.Vector3(14, 12, 18));
   }
   camera.up.set(0, 1, 0);
-  if (matchPhoto && cal) camera.up.fromArray(cal.up);
+  if (matchPhoto && photo) camera.up.fromArray(photo.up);
   orbit.target.copy(target);
   camera.lookAt(target);
   alignOrbitUp(true);
@@ -1705,7 +1773,10 @@ function initThree(): void {
   orbit.minDistance = 5;
   orbit.maxDistance = 650;
   orbit.autoRotateSpeed = 0.6;
-  orbit.addEventListener("change", () => alignOrbitUp());
+  orbit.addEventListener("change", () => {
+    alignOrbitUp();
+    if (camera && Math.abs(camera.near - aerialNearPlane()) > .01) updateViewportProjection();
+  });
   orbit.target.set(0, 1, 0);
 
   gizmo = markRaw(new TransformControls(camera, renderer.domElement));
@@ -1740,11 +1811,15 @@ function initThree(): void {
   });
   resizeObserver.observe(canvasHost.value);
 
+  let lastTickTime = performance.now();
   const tick = () => {
     animationHandle = requestAnimationFrame(tick);
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTickTime) / 1000));
+    lastTickTime = now;
     if (orbit) {
       orbit.autoRotate = autoOrbit.value;
-      if (!exporting.value) orbit.update();
+      if (!exporting.value) orbit.update(dt);
     }
     if (!exporting.value && scene && camera) {
       photoProjectors?.update(camera.position);
@@ -2209,6 +2284,8 @@ function setLightingModeSafe(mode: LightingMode): void {
           </div>
           <div class="viewport-toolbar" role="group" aria-label="场景视角">
             <button type="button" @click="cameraView('photo')">原图视角</button>
+            <button v-if="loadedMeta.modeledObjects" type="button" @click="cameraView('left')">左侧</button>
+            <button v-if="loadedMeta.modeledObjects" type="button" @click="cameraView('right')">右侧</button>
             <button type="button" @click="cameraView('back')">背面视角</button>
             <button type="button" @click="cameraView('top')">俯视</button>
             <button type="button" :class="{ active: autoOrbit }" @click="autoOrbit = !autoOrbit">
@@ -2314,6 +2391,7 @@ function setLightingModeSafe(mode: LightingMode): void {
             <LightingPanel
               v-else-if="inspectorTab === 'light'"
               :route="currentRoute"
+              :projected-pbr="loadedMeta.projectedPbr"
               :lighting="lighting"
               :lighting-mode="lightingMode"
               @preset="lightingPreset"
@@ -2393,6 +2471,8 @@ function setLightingModeSafe(mode: LightingMode): void {
             </div>
             <div class="viewport-toolbar" role="group" aria-label="场景视角">
               <button type="button" @click="cameraView('photo')">原图视角</button>
+              <button v-if="loadedMeta.modeledObjects" type="button" @click="cameraView('left')">左侧</button>
+              <button v-if="loadedMeta.modeledObjects" type="button" @click="cameraView('right')">右侧</button>
               <button type="button" @click="cameraView('back')">背面视角</button>
               <button type="button" @click="cameraView('top')">俯视</button>
               <button type="button" :class="{ active: autoOrbit }" @click="autoOrbit = !autoOrbit">
@@ -2473,6 +2553,7 @@ function setLightingModeSafe(mode: LightingMode): void {
               <LightingPanel
                 v-else-if="inspectorTab === 'light'"
                 :route="currentRoute"
+                :projected-pbr="loadedMeta.projectedPbr"
                 :lighting="lighting"
                 :lighting-mode="lightingMode"
                 @preset="lightingPreset"
@@ -2776,6 +2857,10 @@ function setLightingModeSafe(mode: LightingMode): void {
   left: 50%;
   transform: translateX(-50%);
   display: flex;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  flex-wrap: wrap;
+  justify-content: center;
   padding: 4px;
   gap: 3px;
   background: rgba(21, 29, 28, 0.91);

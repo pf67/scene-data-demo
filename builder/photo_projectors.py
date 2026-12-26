@@ -56,54 +56,88 @@ def clip_near(camera_triangles, near=0.08, owners=None):
 
 
 DEPTH_ERROR_RANGE = 0.30
+DEPTH_LONG_EDGE = 1536
 
 
-def visibility_image(cam, tris, longest=896, reference_depth=None, owners=None):
-    """Rasterize nearest perspective-correct Z at pixel centers, including disocclusion edges."""
-    w, h = np.maximum(1, np.rint(cam.size * min(1.0, longest / max(cam.size))).astype(int))
-    clipped = clip_near((tris - cam.eye) @ cam.r.T,owners=owners)
-    if owners is None:
-        tri=clipped
-    else:
-        tri,owners=clipped
-    pixel = tri @ cam.k.T
-    xy = pixel[:, :, :2] / pixel[:, :, 2:] * ([w, h] / cam.size) - 0.5
-    z = tri[:, :, 2]
+def depth_size(cam, longest=DEPTH_LONG_EDGE):
+    return np.maximum(1, np.rint(cam.size * min(1.0, longest / max(cam.size))).astype(int))
+
+
+def depth_fragments(xy, z, w, h):
+    """Yield triangle IDs, rows, columns and perspective-correct depth at pixel centers."""
+    xy = xy - .5
     lo = np.maximum(0, np.ceil(xy.min(1)).astype(int))
     hi = np.minimum([w - 1, h - 1], np.floor(xy.max(1)).astype(int))
     a, b, c = xy.transpose(1, 0, 2)
     ab, ac = b - a, c - a
     det = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
     keep = (hi >= lo).all(1) & (np.abs(det) > 1e-8)
-    if owners is not None: owners=owners[keep]
+    ids = np.flatnonzero(keep)
     a, ab, ac, det, lo, hi, z = (v[keep] for v in (a, ab, ac, det, lo, hi, z))
     box = np.ceil(np.log2(hi - lo + 1)).astype(int)
-    depth = np.full((h, w), np.inf, np.float32)
-    ownership=np.zeros((h,w),np.int32) if owners is not None else None
     # Batch similar projected sizes so a distant eave and a whole field need
     # neither the same work nor a per-triangle Python rasterization loop.
     for bucket in np.unique(box, axis=0):
         indices = np.flatnonzero(np.all(box == bucket, axis=1))
         bw, bh = 2 ** bucket
         chunk = max(1, 200000 // (bw * bh))
-        for start in range(0, len(indices), chunk):
-            k = indices[start:start + chunk]
-            x = lo[k, 0, None, None] + np.arange(bw)[None, None, :]
-            y = lo[k, 1, None, None] + np.arange(bh)[None, :, None]
-            dx, dy = x - a[k, 0, None, None], y - a[k, 1, None, None]
-            wb = (dx * ac[k, 1, None, None] - dy * ac[k, 0, None, None]) / det[k, None, None]
-            wc = (dy * ab[k, 0, None, None] - dx * ab[k, 1, None, None]) / det[k, None, None]
-            wa = 1.0 - wb - wc
-            inside = ((np.minimum(np.minimum(wa, wb), wc) >= -1e-7)
-                      & (x <= hi[k, 0, None, None]) & (y <= hi[k, 1, None, None]))
-            t, yy, xx = np.nonzero(inside)
-            inv_z = wa[t, yy, xx] / z[k[t], 0] + wb[t, yy, xx] / z[k[t], 1] + wc[t, yy, xx] / z[k[t], 2]
-            rows,cols=lo[k[t],1]+yy,lo[k[t],0]+xx
-            values=(1.0/inv_z).astype(np.float32)
-            np.minimum.at(depth,(rows,cols),values)
-            if ownership is not None:
-                front=values==depth[rows,cols]
-                ownership[rows[front],cols[front]]=owners[k[t[front]]]
+        # A single foreground wall or field can fill the frame. Bound the
+        # working set for those triangles too, even at full source resolution.
+        strip = min(bh, max(1, 200000 // bw))
+        for offset in range(0, bh, strip):
+            for start in range(0, len(indices), chunk):
+                k = indices[start:start + chunk]
+                x = lo[k, 0, None, None] + np.arange(bw)[None, None, :]
+                y = lo[k, 1, None, None] + np.arange(offset, min(offset + strip, bh))[None, :, None]
+                dx, dy = x - a[k, 0, None, None], y - a[k, 1, None, None]
+                wb = (dx * ac[k, 1, None, None] - dy * ac[k, 0, None, None]) / det[k, None, None]
+                wc = (dy * ab[k, 0, None, None] - dx * ab[k, 1, None, None]) / det[k, None, None]
+                wa = 1.0 - wb - wc
+                inside = ((np.minimum(np.minimum(wa, wb), wc) >= -1e-7)
+                          & (x <= hi[k, 0, None, None]) & (y <= hi[k, 1, None, None]))
+                t, yy, xx = np.nonzero(inside)
+                if not len(t):
+                    continue
+                inv_z = wa[t, yy, xx] / z[k[t], 0] + wb[t, yy, xx] / z[k[t], 1] + wc[t, yy, xx] / z[k[t], 2]
+                yield ids[k[t]], lo[k[t], 1] + offset + yy, lo[k[t], 0] + xx, (1.0 / inv_z).astype(np.float32)
+
+
+def fully_visible(uv, z, buffer):
+    """A narrow occluder between the corners and center must force a partial bake."""
+    depth, scale = buffer
+    triangles = np.array([[0, i, i + 1] for i in range(1, len(z) - 1)])
+    covered = False
+    for _, y, x, expected in depth_fragments(uv[triangles] * scale, z[triangles], *depth.shape[::-1]):
+        covered = True
+        if np.any(expected > depth[y, x] + np.maximum(.01, 1e-5 * expected)):
+            return False
+    return covered
+
+
+def rasterize_depth(cam, tris, size, owners=None):
+    w, h = size
+    clipped = clip_near((tris - cam.eye) @ cam.r.T, owners=owners)
+    if owners is None:
+        tri = clipped
+    else:
+        tri, owners = clipped
+    pixel = tri @ cam.k.T
+    xy = pixel[:, :, :2] / pixel[:, :, 2:] * (size / cam.size)
+    depth = np.full((h, w), np.inf, np.float32)
+    ownership = np.zeros((h, w), np.int32) if owners is not None else None
+    for ids, rows, cols, values in depth_fragments(xy, tri[:, :, 2], w, h):
+        np.minimum.at(depth, (rows, cols), values)
+        if ownership is not None:
+            front = values == depth[rows, cols]
+            ownership[rows[front], cols[front]] = owners[ids[front]]
+    return depth, ownership
+
+
+def visibility_image(cam, tris, longest=DEPTH_LONG_EDGE, reference_depth=None, owners=None):
+    """Rasterize nearest perspective-correct Z at pixel centers, including disocclusion edges."""
+    size = depth_size(cam, longest)
+    w, h = size
+    depth, ownership = rasterize_depth(cam, tris, size, owners)
     valid = np.isfinite(depth)
     if not valid.any():
         return None

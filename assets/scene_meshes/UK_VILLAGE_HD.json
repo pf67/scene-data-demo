@@ -1,0 +1,31 @@
+{
+  "code": "UK_VILLAGE_HD",
+  "label": "英伦街区 · 360° 实体重建",
+  "kind": "photo_completed_village",
+  "map_id": "UK_VILLAGE_HD",
+  "building_count": 89,
+  "modeled_objects": {
+    "parked_cars": 64,
+    "outbuildings": 17,
+    "trees": 72,
+    "shrubs": 350,
+    "courtyard_walls": 55,
+    "site_edges": 72
+  },
+  "preserve_scale": true,
+  "source_image": "uk_houses_drone.png",
+  "camera": {
+    "position": [
+      0.0,
+      251.9209,
+      277.8166
+    ],
+    "target": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "fov": 22.1689
+  },
+  "notes": "单图通用重建：89 栋闭合建筑 + 72 棵树木 + 64 辆路边车辆 + 1 视角 DA3 融合与 PBR 摄影烘焙。"
+}

@@ -57,9 +57,18 @@ function onFileChange(event: Event): void {
       <div class="tag-row">
         <span class="tag">{{ loadedMeta.buildingCount || 263 }} 栋闭合建筑</span>
         <span class="tag">2K CC0 PBR</span>
-        <span class="tag">全场景重光照</span>
+        <span class="tag">{{ lightingMode === "match_object" ? "保留原图光影" : "全场景重光照" }}</span>
       </div>
-      <p class="hint">
+      <p v-if="loadedMeta.modeledObjects" class="hint">
+        {{ loadedMeta.modeledObjects.parked_cars }} 辆车、{{ loadedMeta.modeledObjects.trees }} 棵树和
+        {{ loadedMeta.modeledObjects.shrubs }} 株灌木已建成三维物体。各机位共用同一套模型，遮挡位置的细节为推断结果。
+      </p>
+      <p v-else-if="loadedMeta.projectedPbr" class="hint">
+        {{ lightingMode === "match_object"
+          ? "原图视角保留照片细节。转动后，画面逐渐切换到模型自身的材质和阴影。"
+          : "当前由模型材质和太阳光照生成画面。在「光照」中选择「保留原图光影」可对照照片。" }}
+      </p>
+      <p v-else class="hint">
         {{ loadedMeta.completionNote || "高精度 Blender 4.5 水密建筑网格 + Poly Haven 2K 材质图集 + 沥青路面与透贴树木。" }}
       </p>
       <div v-if="routeScenes.length > 1" class="prop-row" role="group" aria-label="精模场景切换">

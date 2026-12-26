@@ -4,6 +4,7 @@ import type { LightingMode, WorkspaceRoute } from "../../types/workspace";
 
 defineProps<{
   route: WorkspaceRoute;
+  projectedPbr?: boolean;
   lighting: SceneLightingState;
   lightingMode: LightingMode;
 }>();
@@ -25,8 +26,10 @@ function onRange(key: keyof SceneLightingState, event: Event): void {
     <h3 class="mono">实时重光照</h3>
     <p class="hint">
       {{
-        route === "calibrated" && lightingMode === "match_object"
-          ? "当前保留参考照片原光影，太阳方向仅作用于新放入的装备与阴影。"
+        projectedPbr && lightingMode === "match_object"
+          ? "原图可见区域保留照片光影，侧面和背面使用模型材质。切换光照预设可为全场景重新打光。"
+          : route === "calibrated" && lightingMode === "match_object"
+          ? "当前保留参考照片原光影，太阳方向仅作用于新放入的装备。"
           : route === "3dgs" && lightingMode === "splat_hybrid"
             ? "3DGS 高斯背景保持原采光，放置装备按太阳方向投射实时阴影。"
             : "物理太阳、天光 IBL 与地面接触阴影随以下参数实时联调。"
@@ -39,7 +42,7 @@ function onRange(key: keyof SceneLightingState, event: Event): void {
       <button type="button" @click="emit('preset', 'overcast')">阴天</button>
     </div>
 
-    <div v-if="route === 'calibrated'" class="mode-row two" role="group" aria-label="标定光照策略">
+    <div v-if="route === 'calibrated' || projectedPbr" class="mode-row two" role="group" aria-label="照片光照策略">
       <button
         type="button"
         :class="{ active: lightingMode === 'match_object' }"

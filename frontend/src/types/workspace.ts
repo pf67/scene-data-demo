@@ -7,6 +7,8 @@ export type TransformMode = "translate" | "rotate" | "scale";
 export type LightingMode = "splat_hybrid" | "match_object" | "relight_all";
 
 export type LoadedSceneMeta = {
+  modeledObjects?: { parked_cars: number; outbuildings: number; trees: number; shrubs: number };
+  projectedPbr?: boolean;
   buildingCount?: number;
   referenceImageUrl?: string;
   completionNote?: string;

@@ -54,6 +54,8 @@ def collect_observations(cameras, images, buffers, roofs, lo, hi, width, height,
     for source, cam in cameras.items():
         src = images[source]
         support = (ground_masks or {}).get(source)
+        if support is not None:
+            support = np.float32(np.asarray(support) != 0)
         zbuf, scale = buffers[source]
         conservative = cv2.erode(np.nan_to_num(zbuf, posinf=1e12), np.ones((3, 3), np.uint8))
         count = 0
@@ -63,15 +65,17 @@ def collect_observations(cameras, images, buffers, roofs, lo, hi, width, height,
             world = np.column_stack((xx.ravel(), np.zeros(xx.size), zz.ravel()))
             with np.errstate(divide="ignore", invalid="ignore"):
                 uv, depth = cam.pixels(world)
-            inside = (depth > .02) & np.isfinite(uv).all(1) & (uv >= 0).all(1) & (uv < cam.size - 1).all(1)
+            inside = (depth > .02) & np.isfinite(uv).all(1) & (uv >= .5).all(1) & (uv <= cam.size - .5).all(1)
             uv[~inside] = 0
+            samples = uv.astype(np.float32).reshape(*xx.shape, 2) - .5
             framed[sl] |= inside.reshape(xx.shape)
             ij = np.clip((uv * scale).astype(int), 0, np.array(zbuf.shape[::-1]) - 1)
             visible = inside & (depth <= conservative[ij[:, 1], ij[:, 0]] + .03) & (footprint[sl].ravel() == 0)
             clear_ray[sl] |= visible.reshape(xx.shape)
             if support is not None:
-                px = uv.astype(int)
-                visible &= support[px[:, 1], px[:, 0]]
+                # Require the same bilinear footprint as the sampled photo.
+                # Nearest masking leaks roof colors along the edge of a yard.
+                visible &= cv2.remap(support, samples, None, cv2.INTER_LINEAR).ravel() >= 1
             # Reject severely undersampled far terrain using the shorter
             # singular axis of the local ground-to-image projection.
             safe_z = np.maximum(depth, .02)
@@ -82,9 +86,9 @@ def collect_observations(cameras, images, buffers, roofs, lo, hi, width, height,
             height_ratio = cam.eye[1] / np.maximum(np.linalg.norm(world - cam.eye, axis=1), .02)
             visible &= (shorter >= .28) | (height_ratio >= .23)
             count += int(visible.sum())
-            edge = np.minimum(uv, cam.size - 1 - uv).min(axis=1)
+            edge = np.minimum(uv, cam.size - uv).min(axis=1)
             weight = (visible * quality * np.clip((edge + 1) / 16, .05, 1)).reshape(xx.shape).astype(np.float32)
-            mapped = cv2.remap(src, uv.astype(np.float32).reshape(*xx.shape, 2), None, cv2.INTER_LINEAR)
+            mapped = cv2.remap(src, samples, None, cv2.INTER_LINEAR)
             rgb[sl] += mapped * weight[:, :, None]
             weights[sl] += weight
         per_view[source] = count

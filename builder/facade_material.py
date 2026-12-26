@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
+from photo_projectors import fully_visible
 
 
 @dataclass
@@ -141,12 +142,17 @@ class FacadeMaterials:
                             v0, v1 = gy[[y0, y1 - 1], 0]
                             pw, ph = (u1 - u0) * width, (v1 - v0) * height
                             corners = locate(np.array([u0, u1, u1, u0]), np.array([v0, v0, v1, v1]))
-                            src = cam.pixels(corners)[0].astype(np.float32)
+                            pixels, depth = cam.pixels(corners)
+                            if (depth <= .1).any() or (pixels < .5).any() or (pixels > cam.size - .5).any():
+                                continue
+                            src = (pixels - .5).astype(np.float32)
                             area = abs(cv2.contourArea(src))
                             if area < 180 or min(pw, ph) < 1.7:
                                 continue
                             quality = cosine * math.sqrt(area) / (1 + 0.22 * (novel is not None))
                             if best is None or quality > best[0]:
+                                if novel is None and not fully_visible(pixels, depth, buffers[cam.source]):
+                                    continue
                                 best = (quality, src, rgb, pw, ph)
                 if best is not None:
                     quality, src, rgb, pw, ph = best

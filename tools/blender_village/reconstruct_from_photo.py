@@ -38,12 +38,13 @@ from layout_solver import (  # noqa: E402
     local_road_frame,
     make_oriented_quad_xz,
     regularize_footprint_to_grid,
-    solve_building_layout,
 )
 from prepare_evidence import _edge_neighbor_gap, build_courtyard_network, laplacian_sharpness  # noqa: E402
+from site_features import extract_outbuildings, ground_classes, ground_confidence, object_mask, trace_boundaries
 from reconstruct_bev_dsm import _huber_affine_depth_fit, _install_da3_optional_shims  # noqa: E402
 from synthesize_multiview import synthesize_novel_views  # noqa: E402
 from visual_qc import run_visual_qc  # noqa: E402
+from vehicle_evidence import cached_vehicle_boxes, vehicle_ground_mask, vehicles_from_boxes  # noqa: E402
 
 
 def run_da3_single_photo(
@@ -106,6 +107,7 @@ def detect_semantics_gdino(
     rgb_u8: np.ndarray,
     *,
     model_id: str = "IDEA-Research/grounding-dino-tiny",
+    vehicles_only: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Run local zero-shot GroundingDINO detection if weights are cached; return empty lists otherwise."""
     empty: dict[str, list[dict[str, Any]]] = {"buildings": [], "roads": [], "cars": [], "trees": []}
@@ -132,6 +134,8 @@ def detect_semantics_gdino(
     ]
     out: dict[str, list[dict[str, Any]]] = {}
     for cls_name, text_q, bt, tt, max_area in prompts:
+        if vehicles_only and cls_name != "cars":
+            continue
         inputs = proc(images=im, text=text_q, return_tensors="pt").to(device)
         with torch.no_grad():
             outputs = model(**inputs)
@@ -620,10 +624,15 @@ def extract_road_centerline(
             best_score = score
             best_id = cid
 
-    if best_id < 0:
+    def no_road() -> dict[str, Any]:
+        # The layout solver still needs a longitudinal axis. Keep it outside the
+        # observed area and never turn that axis into a visible stretch of asphalt.
         centerline_xz = np.array([[bx0 + 10.0, bz1 + 9.0], [bx1 - 10.0, bz1 + 9.0]], dtype=np.float64)
         road_info = build_regularized_road(centerline_xz, carriageway_half_width=3.2, apron_width=1.4, ext_m=140.0)
         return {"centerline_xz": centerline_xz.tolist(), "detected": False, **road_info}
+
+    if best_id < 0:
+        return no_road()
 
     pts_r = np.column_stack([xx[cc_lbl == best_id], zz[cc_lbl == best_id]])
     c_r = pts_r.mean(axis=0)
@@ -639,7 +648,6 @@ def extract_road_centerline(
     edges = np.linspace(s_lo, s_hi, 8)
 
     stations: list[np.ndarray] = []
-    half_widths: list[float] = []
     prev_t: float | None = None
     for k in range(len(edges) - 1):
         in_bin = (s_proj >= edges[k]) & (s_proj <= edges[k + 1])
@@ -657,7 +665,6 @@ def extract_road_centerline(
             core_t = near if len(near) >= 10 else tb
         med_t = float(np.median(core_t))
         prev_t = med_t
-        half_widths.append(float(np.percentile(np.abs(core_t - med_t), 75)))
         s_mid = 0.5 * (edges[k] + edges[k + 1])
         stations.append(c_r + u_dir * s_mid + n_dir * med_t)
 
@@ -671,10 +678,55 @@ def extract_road_centerline(
         cl_sm[1:-1] = 0.25 * cl[:-2] + 0.50 * cl[1:-1] + 0.25 * cl[2:]
         cl = cl_sm
 
-    hw = float(np.clip(np.median(half_widths) if half_widths else 3.4, 2.8, 3.9))
-    apron_w = 1.4
-    road_info = build_regularized_road(cl, carriageway_half_width=hw, apron_width=apron_w, ext_m=6.0)
-    return {"centerline_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in cl], "detected": True, **road_info}
+    # An elongated connected component may contain several streets joined at a
+    # junction. Its smoothed principal axis can cut straight across a lawn. Snap
+    # each station to a locally supported cross section, then trim unsupported
+    # tails and breaks before the corridor is used for layout/clearance checks.
+    arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(cl, axis=0), axis=1))]
+    dist = np.linspace(0.0, arc[-1], max(3, int(np.ceil(arc[-1] / 3.0)) + 1))
+    line = np.stack([np.interp(dist, arc, col) for col in cl.T], axis=1)
+    tangent = np.gradient(line, axis=0)
+    tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-6)
+    lateral = np.column_stack([-tangent[:, 1], tangent[:, 0]])
+    offsets = np.linspace(-9.0, 9.0, 73)
+    probes = line[:, None, :] + offsets[None, :, None] * lateral[:, None, :]
+    pavement = cv2.blur(road_mask.astype(np.float32), (3, 3))
+    support = cv2.remap(
+        pavement, ((probes[:, :, 0] - bx0) / res_m - 0.5).astype(np.float32),
+        ((probes[:, :, 1] - bz0) / res_m - 0.5).astype(np.float32), cv2.INTER_LINEAR,
+    )
+    widths = np.zeros(len(line))
+    shifts = np.zeros(len(line))
+    for i, cross_section in enumerate(support):
+        boundaries = np.flatnonzero(np.diff(np.r_[False, cross_section >= 0.50, False]))
+        best = -np.inf
+        for start, end in boundaries.reshape(-1, 2):
+            width = (end - start) * 0.25
+            mid = 0.5 * (offsets[start] + offsets[end - 1])
+            if width < 2.8 or width > 13.5 or abs(mid) > 5.0:
+                continue
+            score = min(width, 6.0) - abs(mid) * 0.8
+            if score > best:
+                widths[i], shifts[i], best = width, mid, score
+
+    valid = widths > 0
+    # Bridge a single short occlusion (e.g. a vehicle), never a green median.
+    valid[1:-1] |= valid[:-2] & valid[2:] & (support[1:-1, 32:41].mean(axis=1) > 0.35)
+    runs = np.flatnonzero(np.diff(np.r_[False, valid, False])).reshape(-1, 2)
+    if not len(runs):
+        return no_road()
+    start, end = max(runs, key=lambda pair: pair[1] - pair[0])
+    if dist[end - 1] - dist[start] < 18.0:
+        return no_road()
+    shifts = np.interp(dist, dist[widths > 0], shifts[widths > 0])
+    cl = (line + lateral * shifts[:, None])[start:end]
+    cl[1:-1] = 0.25 * cl[:-2] + 0.5 * cl[1:-1] + 0.25 * cl[2:]
+    measured = widths[start:end]
+    hw = float(np.clip(np.percentile(measured[measured > 0], 35) * 0.5, 1.4, 4.5))
+    road_info = build_regularized_road(cl, carriageway_half_width=hw, apron_width=0.65, ext_m=0.5)
+    if not Polygon(road_info["road_apron_polygon_xz"]).is_valid:
+        return no_road()
+    return {"centerline_xz": np.round(cl, 3).tolist(), "detected": True, **road_info}
 
 
 def classify_roof_from_rgb(rgb: np.ndarray, width_m: float, depth_m: float) -> tuple[str, str, float, bool, bool]:
@@ -740,6 +792,137 @@ def _sample_quad_median_rgb(
     return np.median(ref_rgb[vi, ui].astype(np.float32), axis=0)
 
 
+def level_photo_points(pose: dict, depth: np.ndarray, bev: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Flatten the estimated terrain to the editor floor along each source ray.
+
+    Moving only Y changes the apparent positions of the roofs and roads. Scale
+    the ray instead and apply the same correction to the depth used for baking.
+    """
+    points = pose["pts_world"]
+    eye = np.asarray(pose["eye_w"], dtype=np.float32)
+    shape = depth.shape if points.shape[0] == depth.size else depth[::2, ::2].shape
+    x0, _, z0, _ = bev["bounds_xz"]
+    u = ((points[:, 0] - x0) / bev["res_m"] - .5).reshape(shape).astype(np.float32)
+    v = ((points[:, 2] - z0) / bev["res_m"] - .5).reshape(shape).astype(np.float32)
+    # A broad filter suppresses the false "ground" steps under adjacent roofs.
+    ground = cv2.GaussianBlur(bev["dtm"], (0, 0), 5. / bev["res_m"])
+    base = cv2.remap(ground, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    dy = eye[1] - points[:, 1]
+    good = pose["valid_mask_flat"] & (dy > max(2., .2 * eye[1]))
+    ratio = np.ones_like(dy)
+    ratio[good] += np.clip(base.ravel()[good] / dy[good], -.10, .10)
+    corrected = eye + (points - eye) * ratio[:, None]
+    full_ratio = cv2.resize(ratio.reshape(shape), depth.shape[::-1], interpolation=cv2.INTER_LINEAR)
+    return corrected, depth * full_ratio
+
+
+def fit_roof_profile(across: np.ndarray, heights: np.ndarray, depth_m: float) -> tuple[float, float | None]:
+    """Fit an eave and a centred ridge from independent strips across the roof.
+
+    None denotes insufficient evidence to choose a slope. The first value is
+    then the estimated top of the building, including any unknown ridge.
+    """
+    x = 2 * across / depth_m
+    valid = (np.abs(x) <= .92) & np.isfinite(heights)
+    top = float(np.percentile(heights[valid] if valid.any() else heights, 88))
+    strips = []
+    for lo in np.linspace(-.9, .7, 9):
+        use = valid & (x >= lo) & (x < lo + .2)
+        if use.sum() >= 4:
+            strips.append((np.median(1 - np.abs(x[use])), np.median(heights[use]), lo))
+    if len(strips) < 7 or strips[0][2] > -.5 or strips[-1][2] < .5:
+        return top, None
+    pitch, h, _ = np.asarray(strips).T
+    if np.ptp(h) < .32 and np.percentile(heights[valid], 85) - np.percentile(heights[valid], 15) < .55:
+        return float(np.median(h)), 0.
+    rise, eave = np.polyfit(pitch, h, 1)
+    residual = np.median(np.abs(h - (eave + rise * pitch)))
+    if (.4 <= rise <= min(4., depth_m * .48) and eave >= 2.2 and residual < .22 * rise
+            and min(h[len(h) // 2] - h[0], h[len(h) // 2] - h[-1]) > .2 * rise):
+        return float(eave), float(rise)
+    return top, None
+
+
+def _roof_rectangles(points: np.ndarray, resolution: float):
+    """Keep straight terraces together. Split at narrow connections or bends."""
+    queue = [np.arange(len(points))]
+    while queue:
+        idx = queue.pop()
+        area = len(idx) * resolution**2
+        if area < 16.:
+            continue
+        xy = points[idx]
+        center = xy.mean(axis=0)
+        local = xy - center
+        # A trimmed minimum-area rectangle resists side extensions and does not
+        # inherit the unstable PCA angle of nearly square footprints.
+        angles = np.deg2rad(np.arange(0., 90., 2.))
+        axes = np.stack((np.cos(angles), np.sin(angles)))
+        axes = np.column_stack((axes, np.stack((-axes[1], axes[0]))))
+        # Limit angle-search memory even for a large connected neighbourhood.
+        sample = local[::max(1, len(idx) // 3000)]
+        lo, hi = np.percentile(sample @ axes, [2, 98], axis=0)
+        extents = (hi - lo).reshape(2, -1)
+        angle_idx = int(np.argmin(extents.prod(axis=0)))
+        u = axes[:, angle_idx + (len(angles) if extents[1, angle_idx] > extents[0, angle_idx] else 0)]
+        basis = np.array([u, [-u[1], u[0]]])
+        uv = local @ basis.T
+        lo, hi = np.percentile(uv, [1.5, 98.5], axis=0)
+        width, depth = hi - lo + resolution
+        if min(width, depth) < 3.1:
+            continue
+        fill = area / (width * depth)
+        if width > 38 or depth > 16 or (width > 13 and fill < .76):
+            # Find a valley near the middle, keeping both children substantial.
+            hist, bins = np.histogram(uv[:, 0], bins=max(8, round(width)), range=(lo[0], hi[0]))
+            edges = np.arange(len(hist) // 3, len(hist) * 2 // 3 + 1)
+            cut = edges[np.argmin(hist[edges] + .15 * hist.mean() * np.abs(edges - len(hist) / 2))]
+            left = uv[:, 0] < bins[cut]
+            if left.any() and not left.all():
+                queue.extend([idx[left], idx[~left]])
+                continue
+        if fill >= .56:
+            mid = (lo + hi) / 2
+            yield idx, center + mid @ basis, u, width, depth, uv[:, 1] - mid[1]
+
+
+def _trim_footprint(quad: np.ndarray, obstacles: list[Polygon]) -> np.ndarray | None:
+    """Keep the largest supported rectangle when two observed footprints compete."""
+    origin = quad.mean(0)
+    edges = np.diff(quad[:3], axis=0)
+    basis = edges / np.linalg.norm(edges, axis=1)[:, None]
+    local = (quad - origin) @ basis.T
+    lo, hi = local.min(0), local.max(0)
+    area = np.prod(hi - lo)
+    footprint = Polygon(quad)
+    for other in obstacles:
+        if not other.intersects(footprint):
+            continue
+        # Clip only the intruding side, never translate an entire house into
+        # a garden just to satisfy a setback from an extrapolated road line.
+        overlap = other.intersection(footprint).convex_hull
+        coords = overlap.exterior.coords if overlap.geom_type == "Polygon" else overlap.coords
+        uv = (np.asarray(coords) - origin) @ basis.T
+        choices = []
+        for axis in (0, 1):
+            for upper in (False, True):
+                a, b = lo.copy(), hi.copy()
+                if upper:
+                    b[axis] = uv[:, axis].min() - .025
+                else:
+                    a[axis] = uv[:, axis].max() + .025
+                if min(b - a) >= 3.1:
+                    choices.append((float(np.prod(b - a)), a, b))
+        if not choices:
+            return None
+        kept, lo, hi = max(choices, key=lambda item: item[0])
+        if kept < max(15., .48 * area):
+            return None
+        quad = origin + np.clip(local, lo, hi) @ basis
+        footprint = Polygon(quad)
+    return quad
+
+
 def extract_buildings_from_bev(
     bev: dict[str, Any],
     road_info: dict[str, Any],
@@ -748,8 +931,9 @@ def extract_buildings_from_bev(
     intrinsics_k: np.ndarray,
     *,
     max_buildings: int = 120,
+    residential_storeys: int | None = None,
 ) -> dict[str, Any]:
-    """Segment elevated non-vegetation roof regions via BEV nDSM + local PCA ridge tiling, solve layout, and classify materials."""
+    """Fit orthogonal building footprints and roof profiles to above-ground observations."""
     ndsm = bev["ndsm"]
     ortho = bev["ortho"]
     veg_mask = bev["veg_mask"]
@@ -761,7 +945,6 @@ def extract_buildings_from_bev(
     cl = np.asarray(road_info["centerline_xz"], dtype=np.float64)
     road_poly_xz = road_info["road_polygon_xz"]
     apron_poly_xz = road_info["road_apron_polygon_xz"]
-    corridor_hw = float(road_info["corridor_half_width"])
 
     apron_mask = np.zeros((gh, gw), dtype=np.uint8)
     bx0, bx1, bz0, bz1 = bev["bounds_xz"]
@@ -778,123 +961,74 @@ def extract_buildings_from_bev(
     # Avoid dark long-cast shadows on flat lawns/walls pretending to be buildings
     luma_bev = ortho.mean(axis=2)
     cand = (
-        (ndsm >= 1.65)
+        (ndsm >= 2.35)
         & (ndsm <= 15.0)
         & (~veg_mask)
         & (obs_count >= 1)
         & (apron_mask == 0)
         & (luma_bev >= 24.0)
     ).astype(np.uint8) * 255
-    cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-
-    dist = cv2.distanceTransform(cand, cv2.DIST_L2, 5)
-    k_peak = max(7, int(round(4.6 / res_m)) | 1)
-    peak_dil = cv2.dilate(dist, np.ones((k_peak, k_peak), np.uint8))
-    min_r_px = max(2.2, 1.5 / res_m)
-    peaks = ((dist == peak_dil) & (dist >= min_r_px)).astype(np.uint8)
-    n_cc, cc_lbl = cv2.connectedComponents(cand)
-    min_comp_px = max(30, int(round(14.0 / (res_m * res_m))))
-    for cc_id in range(1, n_cc):
-        comp_m = cc_lbl == cc_id
-        if int(comp_m.sum()) >= min_comp_px and int(peaks[comp_m].sum()) == 0:
-            ys_c, xs_c = np.where(comp_m)
-            best_i = int(np.argmax(dist[ys_c, xs_c]))
-            peaks[ys_c[best_i], xs_c[best_i]] = 1
-
-    _, peak_lbl = cv2.connectedComponents(peaks)
-    markers = np.zeros(cand.shape, dtype=np.int32)
-    markers[cand == 0] = 1
-    markers[peaks > 0] = peak_lbl[peaks > 0] + 1
-    gx = cv2.Sobel(ndsm, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(ndsm, cv2.CV_32F, 0, 1, ksize=3)
-    grad_u8 = np.clip(np.hypot(gx, gy) * 35.0, 0, 255).astype(np.uint8)
-    ws = cv2.watershed(np.stack([grad_u8, grad_u8, grad_u8], axis=-1), markers)
-
-    def _pca_axis(pts_2d: np.ndarray, fallback_u: np.ndarray) -> np.ndarray:
-        if len(pts_2d) < 6:
-            return fallback_u
-        c_p = pts_2d.mean(axis=0)
-        _, _, vh_p = np.linalg.svd(pts_2d - c_p, full_matrices=False)
-        u_p = vh_p[0]
-        if u_p[0] < 0.0 or (abs(u_p[0]) < 0.15 and u_p[1] > 0.0):
-            u_p = -u_p
-        return u_p / max(float(np.linalg.norm(u_p)), 1e-8)
-
+    kernel = max(3, round(2.35 / res_m) | 1)
+    cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel, kernel)))
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(cand)
     candidates: list[dict[str, Any]] = []
-    min_reg_px = max(28, int(round(15.0 / (res_m * res_m))))
-    for lbl in np.unique(ws):
-        if int(lbl) < 2:
+    for lbl in range(1, n_cc):
+        if stats[lbl, cv2.CC_STAT_AREA] * res_m**2 < 16:
             continue
-        rmask = (ws == int(lbl)) & (cand > 0)
-        if int(rmask.sum()) < min_reg_px:
-            continue
+        rmask = (labels == lbl) & (obs_count > 0) & (ndsm >= 1.65)
         pts_xz = np.column_stack([xx[rmask], zz[rmask]])
         hs = ndsm[rmask]
         rgb_pts = ortho[rmask].astype(np.float32)
         obs_pts = obs_count[rmask]
-        area_m2 = float(len(hs)) * (res_m * res_m)
-        if area_m2 < 16.0:
-            continue
-        c = pts_xz.mean(axis=0)
-        _, _, u_road, _, _ = local_road_frame(c, cl)
-        u_main = _pca_axis(pts_xz, u_road)
-        v_main = np.array([-u_main[1], u_main[0]], dtype=np.float64)
-        pu = (pts_xz - c) @ u_main
-        pv = (pts_xz - c) @ v_main
-        u_lo, u_hi = float(np.percentile(pu, 3)), float(np.percentile(pu, 97))
-        v_lo, v_hi = float(np.percentile(pv, 3)), float(np.percentile(pv, 97))
-        span_u = u_hi - u_lo
-        span_v = v_hi - v_lo
-        if min(span_u, span_v) < 3.2:
-            continue
-
-        # Tile large or L-shaped terraced blocks into occupied sub-bays using each bay's OWN local orientation
-        n_u = max(1, int(round(span_u / 9.8))) if span_u > 14.5 else 1
-        n_v = max(1, int(round(span_v / 9.2))) if span_v > 12.5 else 1
-        du = span_u / n_u
-        dv = span_v / n_v
-        cell_area = du * dv
-        for iu in range(n_u):
-            ua, ub = u_lo + iu * du, u_lo + (iu + 1) * du
-            for iv in range(n_v):
-                va, vb = v_lo + iv * dv, v_lo + (iv + 1) * dv
-                sub_m = (pu >= ua) & (pu <= ub) & (pv >= va) & (pv <= vb)
-                sub_area = float(int(sub_m.sum())) * (res_m * res_m)
-                if sub_area < max(16.0, 0.34 * cell_area):
-                    continue
-                s_pts = pts_xz[sub_m]
-                sc = s_pts.mean(axis=0)
-                su = _pca_axis(s_pts, u_main)
-                sv = np.array([-su[1], su[0]], dtype=np.float64)
-                spu = (s_pts - sc) @ su
-                spv = (s_pts - sc) @ sv
-                w_m = float(np.clip(np.percentile(spu, 96) - np.percentile(spu, 4), 4.0, 15.0))
-                d_m = float(np.clip(np.percentile(spv, 96) - np.percentile(spv, 4), 3.6, 11.5))
-                h_m = float(np.clip(np.percentile(hs[sub_m], 76), 3.6, 9.6))
-                rgb_med = np.median(rgb_pts[sub_m], axis=0)
-                quad = make_oriented_quad_xz(float(sc[0]), float(sc[1]), w_m, d_m, su)
-                candidates.append(
-                    {
-                        "score": float(obs_pts[sub_m].sum()),
-                        "footprint_xz": quad,
-                        "height_m": h_m,
-                        "w_m": w_m,
-                        "d_m": d_m,
-                        "bev_roof_rgb": rgb_med,
-                    }
-                )
+        for idx, center, u, width, depth, across in _roof_rectangles(pts_xz, res_m):
+            height, rise = fit_roof_profile(across, hs[idx], depth)
+            candidates.append({
+                "score": float(obs_pts[idx].sum()),
+                "footprint_xz": make_oriented_quad_xz(*center, width, depth, u),
+                "height_m": height, "fitted_rise": rise, "w_m": width, "d_m": depth,
+                "bev_roof_rgb": np.median(rgb_pts[idx], axis=0),
+            })
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
     candidates = candidates[:max_buildings]
 
     r_cw, t_cw = cam_pose["r_cw"], cam_pose["t_cw"]
-    raw_buildings: list[dict[str, Any]] = []
-    for idx, item in enumerate(candidates):
-        quad = ensure_ccw_blender_xz(item["footprint_xz"])
+    solved: list[dict[str, Any]] = []
+    obstacles = [Polygon(apron_poly_xz).union(Polygon(road_poly_xz)).buffer(.12)]
+    for item in candidates:
+        quad = _trim_footprint(ensure_ccw_blender_xz(item["footprint_xz"]), obstacles)
+        if quad is None:
+            continue
+        obstacles.append(Polygon(quad).buffer(.32, join_style=2))
+        idx = len(solved)
         h_m = float(item["height_m"])
         pts3d = np.column_stack([quad[:, 0], np.full(len(quad), h_m), quad[:, 1]])
         obs_roof_rgb = _sample_quad_median_rgb(ref_rgb, pts3d, r_cw, t_cw, intrinsics_k, item["bev_roof_rgb"])
+        roof_swatch, archetype, ridge_rise, has_parapet, has_eave = classify_roof_from_rgb(
+            obs_roof_rgb, item["w_m"], item["d_m"]
+        )
+        if item["fitted_rise"] is None:
+            # The measured upper envelope already includes the roof.
+            ridge_rise = min(ridge_rise, max(0., h_m - 2.6))
+            h_m -= ridge_rise
+        else:
+            ridge_rise = item["fitted_rise"]
+        if ridge_rise <= .05:
+            archetype, has_parapet, has_eave = "flat_parapet", True, False
+        elif not has_eave:
+            archetype, has_parapet, has_eave = "gable_silver_metal", False, True
+            roof_swatch = "corrugated_silver"
+        # A reviewed local storey count can correct the compressed vertical
+        # scale of monocular depth on residential rows. Keep sheds independent.
+        sides = np.linalg.norm(np.diff(quad[:3], axis=0), axis=1)
+        reviewed = (residential_storeys in (1, 2) and min(sides) >= 5.5
+                    and np.prod(sides) >= 85. and ridge_rise > 0.)
+        if reviewed:
+            floor_height = np.clip(2.8 + .18 * (h_m / residential_storeys - 2.8), 2.65, 3.15)
+            h_m = float(residential_storeys * floor_height)
+            ridge_rise = float(np.clip(ridge_rise, min(sides)*.15, min(sides)*.32))
+        pts3d[:, 1] = h_m
 
         # Sample camera-facing visible facade wall quad for wall swatch classification
         bot = pts3d.copy()
@@ -920,11 +1054,8 @@ def extract_buildings_from_bev(
         obs_wall_rgb = _sample_quad_median_rgb(
             ref_rgb, best_wall_quad, r_cw, t_cw, intrinsics_k, np.array([210.0, 200.0, 184.0], dtype=np.float32)
         )
-        roof_swatch, archetype, ridge_rise, has_parapet, has_eave = classify_roof_from_rgb(
-            obs_roof_rgb, item["w_m"], item["d_m"]
-        )
         wall_swatch = classify_wall_from_rgb(obs_wall_rgb)
-        raw_buildings.append(
+        solved.append(
             {
                 "id": f"house_{idx + 1:02d}",
                 "index": idx,
@@ -933,6 +1064,7 @@ def extract_buildings_from_bev(
                 "footprint_xz": [[round(float(x), 4), round(float(z), 4)] for x, z in quad],
                 "points_3d": [[round(float(x), 4), round(float(y), 4), round(float(z), 4)] for x, y, z in pts3d],
                 "height_m": round(h_m, 3),
+                "height_source": "residential_storeys" if reviewed else "depth",
                 "height_prior_m": round(h_m, 3),
                 "stories": 2 if h_m >= 5.1 else 1,
                 "archetype": archetype,
@@ -941,6 +1073,7 @@ def extract_buildings_from_bev(
                 "side_wall_swatch": wall_swatch,
                 "front_cornice_brick": False,
                 "ridge_rise": round(ridge_rise, 3),
+                "roof_profile_source": "depth" if item["fitted_rise"] is not None else "estimated",
                 "observed_roof_rgb": [round(float(x), 1) for x in obs_roof_rgb],
                 "observed_wall_rgb": [round(float(x), 1) for x in obs_wall_rgb],
                 "has_parapet": bool(has_parapet),
@@ -949,17 +1082,6 @@ def extract_buildings_from_bev(
             }
         )
 
-    solved = solve_building_layout(
-        raw_buildings,
-        cl,
-        road_poly_xz,
-        apron_poly_xz,
-        apron_half_width=corridor_hw,
-        road_setback=0.35,
-        min_building_gap=0.55,
-        drop_unresolvable_synthetic=True,
-        preserve_orientation=True,
-    )
     layout_audit = audit_layout_geometry(solved, cl, road_poly_xz, apron_poly_xz)
     if layout_audit["verdict"] != "pass":
         raise RuntimeError(f"Layout audit gate failed: {layout_audit}")
@@ -1009,56 +1131,86 @@ def extract_trees_from_bev(
     buildings: list[dict[str, Any]],
     road_info: dict[str, Any],
     *,
-    max_trees: int = 90,
+    max_trees: int = 155,
+    shrubs_out: list[dict[str, Any]] | None = None,
+    parked_cars: list[dict[str, Any]] | None = None,
+    courtyard_walls: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract tall vegetation canopy peaks strictly clear of roads, aprons, and buildings."""
+    """Recover tree crowns and lower hedge runs from colour, relief and occupied footprints."""
     ndsm = bev["ndsm"]
-    veg = bev["veg_mask"]
     xx, zz = bev["xx"], bev["zz"]
     res_m = float(bev["res_m"])
-    corridor_hw = float(road_info["corridor_half_width"])
-    cl = road_info["centerline_xz"]
-    road_poly_xz = road_info["road_polygon_xz"]
-    apron_poly_xz = road_info["road_apron_polygon_xz"]
-    b_shps = [Polygon(b["footprint_xz"]).buffer(1.4) for b in buildings]
+    origin = np.array([xx[0, 0], zz[0, 0]])
+    def pixels(points):
+        return np.rint((np.asarray(points) - origin) / res_m).astype(np.int32)
 
-    canopy = np.where(veg & (ndsm >= 2.1), ndsm, 0.0).astype(np.float32)
-    k_dil = max(7, int(round(4.2 / res_m)) | 1)
-    peak_m = (canopy >= 2.1) & (canopy == cv2.dilate(canopy, np.ones((k_dil, k_dil), np.uint8)))
-    ys_p, xs_p = np.where(peak_m)
-    order = np.argsort(canopy[ys_p, xs_p])[::-1]
-
+    free = np.ones(ndsm.shape, dtype=np.uint8)
+    for polygon in [road_info["road_polygon_xz"], road_info["road_apron_polygon_xz"],
+                    *(b["footprint_xz"] for b in buildings)]:
+        if len(polygon) >= 3:
+            cv2.fillPoly(free, [pixels(polygon)], 0)
+    for wall in courtyard_walls or ():
+        cv2.line(free, pixels(wall["a_xz"]), pixels(wall["b_xz"]), 0, 2)
+    for car in parked_cars or ():
+        cv2.circle(free, pixels(car["xz"]), math.ceil(2.5 / res_m), 0, -1)
+    # Use the finite surveyed polygons, not their infinite tangent lines.
+    # Reserve enough room for the entire crown, including leaf silhouettes.
+    clearance = cv2.distanceTransform(free, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * res_m - res_m
+    green = bev["veg_mask"] | bev.get("grass_mask", False)
+    if "ortho" in bev:
+        green = green | compute_green_mask(bev["ortho"])
+    valid = (bev.get("obs_count", np.ones_like(ndsm)) > 0) & np.isfinite(ndsm)
+    vegetation = green & valid & (free > 0)
+    # A single coloured depth spike at an eave is not canopy support.
+    elevated = vegetation & (ndsm > 1.2)
+    sigma = max(.75, .70 / res_m)
+    mass = cv2.GaussianBlur(elevated.astype(np.float32), (0, 0), sigma)
+    mean = cv2.GaussianBlur(np.where(elevated, ndsm, 0.).astype(np.float32), (0, 0), sigma)
+    canopy = np.where(elevated & (mass > .18) & (clearance > 1.15),
+                      mean / np.maximum(mass, .01), 0.)
+    score = canopy * (.7 + .3 * mass)
+    kernel = max(3, round(3.6 / res_m) | 1)
+    peaks = (canopy >= 1.95) & (score == cv2.dilate(score, np.ones((kernel, kernel), np.uint8)))
+    ys, xs = np.where(peaks)
+    occupied = np.zeros(ndsm.shape, np.uint8)
     trees: list[dict[str, Any]] = []
-    placed_xz: list[np.ndarray] = []
-    for k in order:
+    for k in np.argsort(-score[ys, xs], kind="stable"):
         if len(trees) >= max_trees:
             break
-        py, px = int(ys_p[k]), int(xs_p[k])
-        tx, tz = float(xx[py, px]), float(zz[py, px])
-        th = float(np.clip(canopy[py, px] * 1.05, 3.6, 13.0))
-        trad = float(np.clip(th * 0.34, 1.8, 3.8))
-        if point_in_polygon_2d(tx, tz, road_poly_xz) or point_in_polygon_2d(tx, tz, apron_poly_xz):
+        y, x = int(ys[k]), int(xs[k])
+        if occupied[y, x]:
             continue
-        _, sd_r, _, _, _ = local_road_frame((tx, tz), cl)
-        # Keep merged leaf-card extents safely outside road aprons (audit checks lowest leaf card vertices!)
-        if abs(sd_r) < corridor_hw + trad * 1.85 + 1.2:
-            continue
-        pt_s = Point(tx, tz)
-        if any(bs.contains(pt_s) for bs in b_shps):
-            continue
-        p_arr = np.array([tx, tz], dtype=np.float64)
-        if any(float(np.linalg.norm(p_arr - prev)) < 4.2 for prev in placed_xz):
-            continue
-        placed_xz.append(p_arr)
-        trees.append(
-            {
-                "id": f"tree_{len(trees):03d}",
-                "species": "broadleaf" if len(trees) % 4 != 0 else "poplar",
-                "xz": [round(tx, 3), round(tz, 3)],
-                "height_m": round(th, 2),
-                "radius_m": round(trad, 2),
-            }
-        )
+        h = float(np.clip(max(canopy[y, x], ndsm[y, x]) * 1.15, 2.6, 14.))
+        r = float(min(clearance[y, x] - .1, np.clip(.39*h + .85*mass[y, x], 1.2, 4.2)))
+        trees.append({
+            "id": f"tree_{len(trees):03d}", "species": "poplar" if h > 2.8*r else "broadleaf",
+            "xz": [round(float(xx[y, x]), 3), round(float(zz[y, x]), 3)],
+            "height_m": round(h, 2), "radius_m": round(r, 2),
+        })
+        cv2.circle(occupied, (x, y), math.ceil(max(2.5, 1.5*r) / res_m), 1, -1)
+
+    if shrubs_out is not None:
+        # The local thickness of a green elevated strip controls the clipped
+        # hedge width. Overlapping crowns follow bends instead of a grid.
+        low = vegetation & (ndsm >= .52) & (ndsm < 2.4) & (occupied == 0)
+        near = cv2.blur(low.astype(np.float32), (3, 3))
+        low &= near >= .44
+        patch = cv2.morphologyEx(low.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        thickness = cv2.distanceTransform(patch, cv2.DIST_L2, 5) * res_m
+        strength = np.minimum(thickness, 1.1) * near * np.minimum(ndsm, 1.8)
+        ys, xs = np.where(low & (clearance > .65))
+        for k in np.argsort(-strength[ys, xs], kind="stable"):
+            if len(shrubs_out) >= 350:
+                break
+            y, x = int(ys[k]), int(xs[k])
+            if occupied[y, x]:
+                continue
+            r = float(min(clearance[y, x] - .1, np.clip(thickness[y, x]+.2, .57, 1.30)))
+            shrubs_out.append({
+                "xz": [round(float(xx[y, x]), 3), round(float(zz[y, x]), 3)],
+                "height_m": round(float(np.clip(ndsm[y, x], .55, 1.85)), 2), "radius_m": round(r, 2),
+            })
+            cv2.circle(occupied, (x, y), math.ceil(1.10*r / res_m), 1, -1)
     return trees
 
 
@@ -1070,9 +1222,17 @@ def extract_parked_cars(
     cam_pose: dict[str, Any],
     intrinsics_k: np.ndarray,
     *,
-    max_cars: int = 8,
+    max_cars: int = 64,
+    rgb: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Place parked vehicles from GDINO detections or strict roadside compactness candidates."""
+    car_dets = (detections or {}).get("cars", [])
+    if rgb is not None and car_dets:
+        cars, masked = vehicles_from_boxes(rgb, car_dets, cam_pose, intrinsics_k, buildings, road_info, max_cars)
+        bev["vehicle_mask"] = vehicle_ground_mask(masked, bev["bounds_xz"], bev["ndsm"].shape)
+        return cars
+    if not road_info.get("detected", True):
+        return []
     cl = road_info["centerline_xz"]
     apron_hw = float(road_info["corridor_half_width"])
     b_shps = [Polygon(b["footprint_xz"]).buffer(1.6) for b in buildings]
@@ -1080,7 +1240,6 @@ def extract_parked_cars(
     placed: list[np.ndarray] = []
 
     paints = ("white", "silver", "charcoal", "blue")
-    car_dets = (detections or {}).get("cars", [])
     if car_dets:
         # Intersect car base centers with ground via CAM_ref ray projection
         r_cw = cam_pose["r_cw"]
@@ -1116,6 +1275,7 @@ def extract_parked_cars(
             )
     else:
         # Strict roadside shoulder blob heuristic when GDINO is absent
+        max_cars = min(8, max_cars)
         ndsm, xx, zz = bev["ndsm"], bev["xx"], bev["zz"]
         res_m = float(bev["res_m"])
         blob = ((ndsm >= 0.45) & (ndsm <= 1.85) & (~bev["veg_mask"])).astype(np.uint8) * 255
@@ -1146,6 +1306,8 @@ def extract_parked_cars(
                     "paint": paints[len(cars) % len(paints)],
                 }
             )
+    if "bounds_xz" in bev:
+        bev["vehicle_mask"] = vehicle_ground_mask(cars, bev["bounds_xz"], bev["ndsm"].shape)
     return cars
 
 
@@ -1158,13 +1320,17 @@ def build_adaptive_ground_texture(
     parked_cars: list[dict[str, Any]],
     road_info: dict[str, Any],
     swatches: dict[str, dict[str, str]],
+    *,
+    da3: dict[str, Any] | None = None,
+    cam_pose: dict[str, Any] | None = None,
+    texture_size: int | None = None,
 ) -> tuple[dict[str, str], list[float]]:
-    """Build 2048x2048 scene-adaptive ground atlas by harmonizing meadow/earth base with BEV orthophoto & contact AO."""
-    size = 2048
+    """Bake a depth-checked ground orthophoto, including roads, without elevated objects."""
+    size = texture_size or (4096 if da3 and max(da3["rgb_u8"].shape[:2]) >= 1500 else 2048)
     bx0, bx1, bz0, bz1 = [float(v) for v in ground_bounds]
-    gx = np.linspace(bx0, bx1, size, dtype=np.float64)
-    gz = np.linspace(bz0, bz1, size, dtype=np.float64)
-    xx, zz = np.meshgrid(gx, gz)
+    gx = bx0 + (np.arange(size, dtype=np.float32) + 0.5) * ((bx1 - bx0) / size)
+    gz = bz0 + (np.arange(size, dtype=np.float32) + 0.5) * ((bz1 - bz0) / size)
+    res_m = float(bev["res_m"])
 
     # Sample scene's dominant open-ground / grass base color from observed sunlit low-nDSM BEV pixels
     low_obs = (bev["obs_count"] >= 1) & (bev["ndsm"] < 0.85) & (~bev["road_prior"])
@@ -1176,15 +1342,45 @@ def build_adaptive_ground_texture(
     else:
         base_rgb = np.array([96.0, 118.0, 68.0], dtype=np.float32)
 
-    rng = np.random.default_rng(109)
-    low_n = cv2.resize(rng.normal(0.0, 1.0, (24, 24)).astype(np.float32), (size, size), interpolation=cv2.INTER_CUBIC)
-    med_n = cv2.resize(rng.normal(0.0, 1.0, (96, 96)).astype(np.float32), (size, size), interpolation=cv2.INTER_CUBIC)
-    fine_n = cv2.resize(rng.normal(0.0, 6.0, (384, 384)).astype(np.float32), (size, size), interpolation=cv2.INTER_LINEAR)
-    ground = np.clip(
-        base_rgb[None, None, :] + low_n[:, :, None] * 10.0 + med_n[:, :, None] * 5.0 + fine_n[:, :, None],
-        18.0,
-        242.0,
-    ).astype(np.float32)
+    # A soft foreground edge must not borrow roof/foliage pixels. Normalize
+    # the filtered color by the very same ground support used for blending.
+    ortho = bev["ortho"].astype(np.float32)
+    blocked = bev.get("object_mask")
+    if blocked is None:
+        blocked = object_mask(bev, buildings, [], [], courtyard_walls)
+    support = ground_confidence(bev, blocked)
+    blocked = blocked.astype(np.float32)
+    paved_fill = ground_classes(bev, support)
+    # In cluttered courtyards erosion of a dark roof or parked van can leave
+    # a recognisable fragment even after semantic masking. Keep only terrain
+    # tone there; allow photographic line markings on continuous paving.
+    street = cv2.GaussianBlur(bev["road_prior"].astype(np.float32), (0, 0), 1.45 / res_m)
+    open_road = np.clip((street - .45) * 4., 0., 1.) * paved_fill
+
+    # Estimate a gentle broad shadow lift within each material class. A bright
+    # lawn should not lighten asphalt. Local differences such as road paint
+    # are preserved, and direct shadows can be computed by the renderer.
+    luma = cv2.cvtColor(ortho, cv2.COLOR_RGB2GRAY)
+    lift = np.ones_like(support)
+    grass = bev["grass_mask"]
+    pavement = bev["road_prior"] & ~grass
+    for region in (grass, pavement, ~(grass | pavement)):
+        weights = support * region
+        if weights.sum() < 20:
+            continue
+        sigma = max(1.0, 4.0 / res_m)
+        sums = cv2.GaussianBlur(luma * weights, (0, 0), sigma)
+        mass = cv2.GaussianBlur(weights, (0, 0), sigma)
+        local = sums / np.maximum(mass, 1e-4)
+        mask = region & (mass > 0.10)
+        lift[mask] += np.clip((local[mask] - luma[mask] - 12.0) / 110.0, 0.0, 0.32)
+    lift = cv2.GaussianBlur(lift, (3, 3), 0.8)
+    ground_only = ortho * support[:, :, None]
+    # Fill small scanline gaps with nearby ground, never unobserved black.
+    near_mass = cv2.GaussianBlur(support, (9, 9), 1.5)
+    near_rgb = cv2.GaussianBlur(ground_only, (9, 9), 1.5) / np.maximum(near_mass[:, :, None], 1e-4)
+    ground_only += near_rgb * (0.65 * (1.0 - support) * near_mass)[:, :, None]
+    weight_map = support + 0.65 * (1.0 - support) * near_mass
 
     def world_to_grid(pts_xz: np.ndarray) -> np.ndarray:
         p = np.asarray(pts_xz, dtype=np.float64)
@@ -1196,13 +1392,12 @@ def build_adaptive_ground_texture(
     # Tiled concrete aprons directly around building pads
     apron_src = np.asarray(Image.open(swatches["concrete_apron"]["albedo"]).convert("RGB"), dtype=np.float32)
     ah, aw = apron_src.shape[:2]
-    tiled_apron = cv2.remap(
-        apron_src,
-        np.mod((xx - bx0) / 10.0 * aw, aw).astype(np.float32),
-        np.mod((zz - bz0) / 10.0 * ah, ah).astype(np.float32),
-        cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_WRAP,
-    )
+    asphalt_path = swatches.get("road_asphalt", {}).get("albedo")
+    asphalt = np.asarray(Image.open(asphalt_path).convert("RGB"), dtype=np.float32) if asphalt_path else apron_src
+    asphalt = cv2.resize(asphalt, (512, 512), interpolation=cv2.INTER_AREA)
+    pavement_pixels = ortho[(support > .65) & pavement]
+    asphalt_color = np.median(pavement_pixels, axis=0) if len(pavement_pixels) else np.array([113, 113, 112])
+    asphalt = (asphalt - asphalt.mean(axis=(0, 1))) * .52 + np.clip(asphalt_color, 80, 160)
 
     yard_mask = np.zeros((size, size), dtype=np.uint8)
     contact_occ = np.zeros((size, size), dtype=np.uint8)
@@ -1211,27 +1406,7 @@ def build_adaptive_ground_texture(
         c = pts_xz.mean(0)
         cv2.fillConvexPoly(yard_mask, world_to_grid(c + (pts_xz - c) * 1.18), 255)
         cv2.fillConvexPoly(contact_occ, world_to_grid(pts_xz), 255)
-    yard_alpha = cv2.GaussianBlur((yard_mask > 0).astype(np.float32), (11, 11), 3.0) * 0.72
-    ground = ground * (1.0 - yard_alpha[:, :, None]) + tiled_apron * yard_alpha[:, :, None]
-
-    # Blend real DA3 BEV orthophoto across ALL observed ground areas (outside buildings & primary road)
-    road_mask = np.zeros((size, size), dtype=np.uint8)
-    cv2.fillPoly(road_mask, [world_to_grid(np.asarray(road_info["road_polygon_xz"], dtype=np.float64))], 255)
-
-    bx_m0, bx_m1, bz_m0, bz_m1 = bev["bounds_xz"]
-    bh, bw = bev["ortho"].shape[:2]
-    bu = ((xx - bx_m0) / max(bx_m1 - bx_m0, 1e-4) * bw - 0.5).astype(np.float32)
-    bv = ((zz - bz_m0) / max(bz_m1 - bz_m0, 1e-4) * bh - 0.5).astype(np.float32)
-    in_bev = (bu >= 1.0) & (bu <= bw - 2.0) & (bv >= 1.0) & (bv <= bh - 2.0)
-    ortho_s = cv2.remap(bev["ortho"].astype(np.float32), bu, bv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    ndsm_s = cv2.remap(bev["ndsm"].astype(np.float32), bu, bv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=99.0)
-    obs_s = cv2.remap(bev["obs_count"].astype(np.float32), bu, bv, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-
-    valid_g = in_bev & (obs_s >= 1.0) & (ndsm_s < 1.35) & (contact_occ == 0) & (road_mask == 0)
-    if valid_g.any():
-        alpha_o = cv2.GaussianBlur(valid_g.astype(np.float32), (17, 17), 4.5) * 0.78
-        ground = ground * (1.0 - alpha_o[:, :, None]) + ortho_s * alpha_o[:, :, None]
-
+    yard_mask = cv2.GaussianBlur(yard_mask, (11, 11), 3.0)
     for w in courtyard_walls:
         seg = world_to_grid(np.array([w["a_xz"], w["b_xz"]]))
         cv2.line(contact_occ, tuple(seg[0]), tuple(seg[1]), 220, 4)
@@ -1239,17 +1414,83 @@ def build_adaptive_ground_texture(
         cg = world_to_grid(np.array([car["xz"]]))[0]
         cv2.circle(contact_occ, (int(cg[0]), int(cg[1])), 9, 200, -1)
 
-    ao_blur = cv2.GaussianBlur(contact_occ.astype(np.float32) / 255.0, (19, 19), 4.5)
-    ground *= (1.0 - 0.44 * ao_blur)[:, :, None]
+    sigma_px = max(0.8, 0.22 * size / max(bx1 - bx0, bz1 - bz0))
+    ao_blur = cv2.GaussianBlur(contact_occ, (0, 0), sigma_px)
+    rng = np.random.default_rng(109)
+    noise = cv2.resize(rng.normal(0, 8, (32, 32)).astype(np.float32), (size, size), interpolation=cv2.INTER_CUBIC)
+    noise += cv2.resize(rng.normal(0, 5, (320, 320)).astype(np.float32), (size, size), interpolation=cv2.INTER_LINEAR)
+    noise += rng.standard_normal((size, size), dtype=np.float32) * 4.5
+    bx_m0, _, bz_m0, _ = bev["bounds_xz"]
+    project = da3 is not None and cam_pose is not None and "depth" in da3 and "dtm" in bev
+    if project:
+        k = da3["intrinsics"]
+        r, t = cam_pose["r_cw"].astype(np.float32), cam_pose["t_cw"].astype(np.float32)
+        depth = da3["depth"].astype(np.float32) * float(cam_pose["scale_factor"])
+        ref = da3["rgb_u8"]
+    # Work in strips to bound peak memory when baking a 4K ground map.
+    ground = np.empty((size, size, 3), dtype=np.uint8)
+    rough = np.empty((size, size), dtype=np.uint8)
+    road_weight = pavement * support + (1. - support) * paved_fill
+    for start in range(0, size, 128):
+        rows = slice(start, start + 128)
+        xx, zz = np.meshgrid(gx, gz[rows])
+        bu = (xx - bx_m0) / res_m - 0.5
+        bv = (zz - bz_m0) / res_m - 0.5
 
-    asphalt_col = np.clip(np.array([116.0, 114.0, 112.0], dtype=np.float32) + med_n[:, :, None] * 4.0, 20, 235)
-    ground[road_mask > 0] = asphalt_col[road_mask > 0]
+        def sample(field: np.ndarray) -> np.ndarray:
+            return cv2.remap(field, bu, bv, cv2.INTER_LINEAR)
 
-    rough = np.where(road_mask > 0, 0.80 + med_n * 0.04, 0.92 + med_n * 0.04)
-    rough_u8 = np.clip(cv2.resize((rough * 255.0).astype(np.uint8), (512, 512), interpolation=cv2.INTER_AREA), 60, 248)
+        weight = sample(weight_map)
+        obs = sample(ground_only) / np.maximum(weight[:, :, None], 1e-4)
+        if project:
+            # Reproject the smooth ground height to the full-resolution photo.
+            # Only accept samples that agree with measured depth at that pixel.
+            yy = sample(bev["dtm"])
+            def camera_coord(index: int) -> np.ndarray:
+                return r[index, 0] * xx + r[index, 1] * yy + r[index, 2] * zz + t[index]
+            z = camera_coord(2)
+            inv = 1.0 / np.maximum(z, 1e-3)
+            u = (camera_coord(0) * inv * k[0, 0] + k[0, 2]).astype(np.float32)
+            v = (camera_coord(1) * inv * k[1, 1] + k[1, 2]).astype(np.float32)
+            observed_depth = cv2.remap(depth, u, v, cv2.INTER_LINEAR)
+            error = np.abs(observed_depth - z)
+            visible = (z > 1.0) & (observed_depth > 0.0) & np.isfinite(error)
+            confidence = np.where(visible, np.clip((.70 - error) / .45, 0.0, 1.0), 0.0)
+            alpha = (confidence * sample(support))[:, :, None]
+            photo = cv2.remap(ref, u, v, cv2.INTER_LINEAR)
+            obs += alpha * (photo - obs)
+        obs *= sample(lift)[:, :, None]
+        tiled = cv2.remap(apron_src, (xx - bx0) * (aw / 10.0), (zz - bz0) * (ah / 10.0),
+                          cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        fill = base_rgb.astype(np.float32) + noise[rows, :, None]
+        fill += (tiled - fill) * (yard_mask[rows, :, None] * (0.72 / 255.0))
+        road_tex = cv2.remap(asphalt, xx * 32, zz * 32, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        fill += (road_tex - fill) * sample(paved_fill)[:, :, None]
+        if buildings:
+            road = sample(open_road)[:, :, None]
+            # Ground outside a street is reconstructed from colour classes,
+            # not from a flattened view of structures, shadows or foliage.
+            tone = np.clip((obs - fill).mean(axis=2, keepdims=True), -21., 21.)
+            terrain = fill + .48*tone
+            asphalt_tone = road_tex + np.clip(obs - road_tex, -42., 44.) * .68
+            # Preserve bright neutral road paint in fully supported pixels.
+            marking = (obs.min(axis=2) > 176) & (np.ptp(obs, axis=2) < 34) & (weight > .9)
+            asphalt_tone[marking] = obs[marking]
+            obs = terrain + road * (asphalt_tone - terrain)
+        # Only carry through reliable, low, unoccluded ground. At weak
+        # boundaries retain the pavement colour but not floating object edges.
+        weight *= 1. - sample(blocked)
+        weight[contact_occ[rows] == 255] = 0
+        blend = fill + (obs - fill) * weight[:, :, None]
+        # Contact tint only where evidence is missing. Do not bake another
+        # dark halo over shadows already present in the source photograph.
+        blend *= (1.0 - (0.16 / 255.0) * ao_blur[rows] * (1.0 - weight))[:, :, None]
+        ground[rows] = np.clip(blend, 0, 255).astype(np.uint8)
+        rough[rows] = np.clip(232 - 29 * sample(road_weight) + noise[rows] * 0.4, 60, 248).astype(np.uint8)
+    rough_u8 = cv2.resize(rough, (1024, 1024), interpolation=cv2.INTER_AREA)
     ground_path = out_dir / "farmland_ground_albedo.jpg"
     rough_path = out_dir / "farmland_ground_roughness.jpg"
-    Image.fromarray(np.clip(ground, 0, 255).astype(np.uint8)).save(ground_path, quality=86)
+    Image.fromarray(ground).save(ground_path, quality=94, subsampling=0)
     Image.fromarray(rough_u8).save(rough_path, quality=82)
 
     # Convert sRGB outer meadow base color to linear RGB for Blender Horizon_Meadow_Skirt
@@ -1595,10 +1836,12 @@ def _assemble_and_write_spec(
     cameras: list[dict[str, Any]],
     manifest: dict[str, Any],
     anchor_buildings: list[dict[str, Any]] | None = None,
+    residential_storeys: int | None = None,
 ) -> tuple[dict[str, Any], Path, dict[str, Any]]:
     """Build buildings/trees/cars/walls/ground atlas from BEV + cameras and write village_spec.json."""
     rgb_u8 = da3["rgb_u8"]
-    bldg_out = extract_buildings_from_bev(bev, road_info, rgb_u8, cam_pose, da3["intrinsics"])
+    bldg_out = extract_buildings_from_bev(bev, road_info, rgb_u8, cam_pose, da3["intrinsics"],
+                                           residential_storeys=residential_storeys)
     if anchor_buildings:
         buildings = json.loads(json.dumps(anchor_buildings))
         accepted_polys = [Polygon(b["footprint_xz"]).buffer(0.0) for b in buildings]
@@ -1662,8 +1905,8 @@ def _assemble_and_write_spec(
     else:
         buildings = bldg_out["buildings"]
         layout_audit = bldg_out["layout_audit"]
-    trees = extract_trees_from_bev(bev, buildings, road_info)
-    parked_cars = extract_parked_cars(bev, buildings, road_info, detections, cam_pose, da3["intrinsics"])
+    parked_cars = extract_parked_cars(bev, buildings, road_info, detections, cam_pose, da3["intrinsics"], rgb=rgb_u8)
+    sheds = extract_outbuildings(bev, buildings, road_info)
 
     all_polys = [np.asarray(b["footprint_xz"], dtype=np.float64) for b in buildings]
     cw_walls, _ = build_courtyard_network(
@@ -1678,12 +1921,20 @@ def _assemble_and_write_spec(
         for wi, w in enumerate(cw_walls[:55])
     ]
 
+    footprints = buildings + sheds
+    structures = trace_boundaries(bev, footprints, cw_walls)
+    fences = [seg for seg in structures if seg["kind"] == "fence"]
+    shrubs = []
+    trees = extract_trees_from_bev(bev, footprints, road_info, shrubs_out=shrubs,
+                                   courtyard_walls=cw_walls + fences, parked_cars=parked_cars)
+    bev["object_mask"] = object_mask(bev, footprints, trees, shrubs, cw_walls + fences)
     bx0, bx1, bz0, bz1 = bev["bounds_xz"]
     ground_bounds = [round(bx0 - 65.0, 1), round(bx1 + 65.0, 1), round(bz0 - 75.0, 1), round(bz1 + 75.0, 1)]
     swatches = dict(manifest["swatches"])
     foliage_swatches = dict(manifest["foliage"])
     ground_sw, horizon_rgb = build_adaptive_ground_texture(
-        out_dir, bev, ground_bounds, buildings, cw_walls, parked_cars, road_info, swatches
+        out_dir, bev, ground_bounds, footprints, cw_walls + fences, parked_cars, road_info, swatches,
+        da3=da3, cam_pose=cam_pose,
     )
     swatches["farmland_ground"] = ground_sw
 
@@ -1698,7 +1949,10 @@ def _assemble_and_write_spec(
         "adaptive_qc_views": True,
         "horizon_color_rgb": horizon_rgb,
         "road_apron_width_m": float(road_info["apron_width"]),
-        "road_extend_m": 6.0,
+        # A single fitted corridor is a clearance constraint. The measured
+        # orthophoto retains all branches, markings, verges and driveways.
+        "road_surface_mode": "orthophoto",
+        "road_extend_m": 0.5,
         "sun_elevation_deg": 40.0,
         "sun_azimuth_deg": 38.0,
         "sun_energy": 4.9,
@@ -1725,7 +1979,9 @@ def _assemble_and_write_spec(
         "courtyard_walls": cw_walls,
         "courtyard_gates": [],
         "trees": trees,
-        "shrubs": [],
+        "shrubs": shrubs,
+        "outbuildings": sheds,
+        "site_edges": structures,
         "cameras": cameras,
         "buildings": buildings,
         "swatches": swatches,
@@ -1737,6 +1993,7 @@ def _assemble_and_write_spec(
             "bev_bounds_xz": list(bev["bounds_xz"]),
             "bev_res_m": round(float(bev["res_m"]), 3),
             "multiview_cameras": mv_count,
+            "residential_storeys": residential_storeys,
         },
         "notes": (
             f"{'多视角 AI 融合重建' if mv_count > 0 else '单图通用重建'}：{len(buildings)} 栋闭合建筑 + "
@@ -1751,6 +2008,10 @@ def _assemble_and_write_spec(
     stats = {
         "buildings": len(buildings),
         "trees": len(trees),
+        "shrubs": len(shrubs),
+        "outbuildings": len(sheds),
+        "kerbs": len(structures) - len(fences),
+        "fences": len(fences),
         "cars": len(parked_cars),
         "walls": len(cw_walls),
         "cameras": len(cameras),
@@ -1769,6 +2030,7 @@ def reconstruct_from_photo(
     pbr_cache: Path | None = None,
     skip_blender: bool = False,
     multiview_provider: str = "none",
+    residential_storeys: int | None = None,
     multiview_angles: tuple[float, ...] | list[float] = (-60.0, 60.0, 180.0),
     comfy_url: str | None = None,
     gateway_upstream: str | None = None,
@@ -1797,7 +2059,17 @@ def reconstruct_from_photo(
 
     print("[Stage C] Rasterizing BEV nDSM & extracting road/buildings/trees...")
     bev = rasterize_single_view_bev(cam_pose["pts_world"], cam_pose["pts_rgb"], cam_pose["pts_conf"], cam_pose["valid_mask_flat"])
+    cam_pose["pts_world"], da3["depth"] = level_photo_points(cam_pose, da3["depth"], bev)
+    bev = rasterize_single_view_bev(cam_pose["pts_world"], cam_pose["pts_rgb"], cam_pose["pts_conf"], cam_pose["valid_mask_flat"])
     road_info = extract_road_centerline(bev, detections, cam_pose, da3["intrinsics"])
+    # Supplemental detections are for objects only. Camera calibration must
+    # stay independent of a workstation-specific detector or sample cache.
+    vehicles = cached_vehicle_boxes(rgb_u8)
+    if vehicles is not None:
+        detections["cars"] = vehicles
+    elif local_model := os.environ.get("SCENE_VEHICLE_MODEL"):
+        extra = detect_semantics_gdino(rgb_u8, model_id=local_model, vehicles_only=True)
+        detections["cars"] = extra["cars"] or detections["cars"]
     manifest = fetch_and_build_pbr_assets(out_dir, offline=True, cache_dir=pbr_cache, photo_path=photo_path)
 
     full_w, full_h = da3["image_size"]
@@ -1838,6 +2110,7 @@ def reconstruct_from_photo(
         detections=detections,
         cameras=[ref_cam],
         manifest=manifest,
+        residential_storeys=residential_storeys,
     )
     print(f"  Pass-1 Spec ready -> {spec_path} ({pass1_stats})")
 
@@ -1845,6 +2118,7 @@ def reconstruct_from_photo(
         return {"spec": str(spec_path), **pass1_stats, "elapsed_s": round(time.monotonic() - t0, 1)}
 
     blend_path = out_dir / "village_master.blend"
+    depth_m = (da3["depth"] * cam_pose["scale_factor"]).astype(np.float32)
     uv_map_path = out_dir / "uv_atlas_map.json"
     probes_path = out_dir / "bake_probes.npz"
 
@@ -1858,10 +2132,12 @@ def reconstruct_from_photo(
             blend_path=blend_path,
         )
         print(f"[{stage_prefix}3] Baking 2K PBR + multi-view photo-facade atlases...")
-        return bake_atlases(spec_path=spec_path, uv_map_path=uv_map_path, probes_path=probes_path, out_dir=out_dir, blend_path=blend_path)
+        return bake_atlases(spec_path=spec_path, uv_map_path=uv_map_path, probes_path=probes_path,
+                            out_dir=out_dir, blend_path=blend_path, reference_depth_m=depth_m)
 
     bake_pass1 = _run_blender_build_and_bake("Pass1-")
     pass1_stats["photo_facade_faces"] = bake_pass1["photo_facade_faces"]
+    pass1_stats["photo_roof_faces"] = bake_pass1["photo_roof_faces"]
     pass1_stats["mean_observed_coverage"] = bake_pass1["mean_observed_coverage"]
 
     mv_summary: dict[str, Any] | None = None
@@ -1913,9 +2189,11 @@ def reconstruct_from_photo(
                 cameras=[ref_cam] + novel_cams,
                 manifest=manifest,
                 anchor_buildings=spec["buildings"],
+                residential_storeys=residential_storeys,
             )
             bake_pass2 = _run_blender_build_and_bake("Pass2-")
             pass2_stats["photo_facade_faces"] = bake_pass2["photo_facade_faces"]
+            pass2_stats["photo_roof_faces"] = bake_pass2["photo_roof_faces"]
             pass2_stats["mean_observed_coverage"] = bake_pass2["mean_observed_coverage"]
             final_stats = dict(pass2_stats)
             mv_summary = {
@@ -1966,6 +2244,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output", type=Path, default=None)
     p.add_argument("--pbr-cache", type=Path, default=ROOT / "artifacts/blender_village/pbr_cache")
     p.add_argument("--skip-blender", action="store_true")
+    p.add_argument("--residential-storeys", type=int, choices=(1, 2),
+                   help="Optional observed number of floors for large pitched-roof homes")
     p.add_argument(
         "--multiview-provider",
         default="none",
@@ -1994,6 +2274,7 @@ if __name__ == "__main__":
         pbr_cache=args.pbr_cache.resolve() if args.pbr_cache else None,
         skip_blender=args.skip_blender,
         multiview_provider=args.multiview_provider,
+        residential_storeys=args.residential_storeys,
         multiview_angles=args.multiview_angles,
         comfy_url=args.comfy_url,
         gateway_upstream=args.gateway_upstream,

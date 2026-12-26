@@ -9,12 +9,11 @@ import sys
 from pathlib import Path
 
 import bpy  # type: ignore
-from mathutils import Vector  # type: ignore
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools/blender_bridge")]
 
-from blender_bridge_addon import blender_to_three, run_audit  # noqa: E402
+from blender_bridge_addon import run_audit  # noqa: E402
 
 
 def export_village(
@@ -59,23 +58,28 @@ def export_village(
     scene["reference_image_url"] = (
         "/api/builder/sources/village/image" if out_glb.stem == "VILLAGE_BLENDER" else f"/api/scenes/3d/{out_glb.stem}/source"
     )
-    cam = bpy.data.objects.get("CAM_ref") or scene.camera
-    if cam is not None:
-        eye = cam.matrix_world.translation
-        forward = cam.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
-        scene["camera_position"] = spec["camera"]["position"]
-        scene["camera_target"] = spec["camera"]["target"]
-        scene["camera_fov"] = float(spec["camera"]["fov"])
-    else:
-        scene["camera_position"] = spec["camera"]["position"]
-        scene["camera_target"] = spec["camera"]["target"]
-        scene["camera_fov"] = float(spec["camera"]["fov"])
+    scene["camera_position"] = spec["camera"]["position"]
+    scene["camera_target"] = spec["camera"]["target"]
+    scene["camera_fov"] = float(spec["camera"]["fov"])
+    ref = next((c for c in spec["cameras"] if c["source_clip"] == "ref"), None)
+    if ref:
+        # The original camera is only a pose. All observations have already
+        # been assigned to fixed geometry. No view-dependent screen image.
+        w, h = ref["width"], ref["height"]
+        scene["reference_size"] = [w, h]
+        scene["principal"] = [ref["cx"] / w, ref["cy"] / h]
+        scene["focal_ratio"] = ref["fx"] / ref["fy"]
+        scene["camera_fov"] = math.degrees(2 * math.atan(h / (2 * ref["fy"])))
+        scene["camera_up"] = [-v for v in ref["r_cw"][1]]
+
+    counts = {key: len(spec.get(key, [])) for key in
+              ("parked_cars", "outbuildings", "trees", "shrubs", "courtyard_walls", "site_edges")}
+    scene["modeled_objects"] = counts
 
     scene["building_count"] = int(audit["closed_buildings"])
     scene["source_image"] = src_name
     scene["completion_note"] = (
-        f"{int(audit['closed_buildings'])} closed watertight rural buildings with real photo front facades, "
-        "CC0 Poly Haven PBR atlases, dedicated tiled asphalt road, alpha-cutout 3D foliage, compound walls/gates, and vehicles."
+        "各个机位使用同一套三维建筑、门窗和植被。单图看不到的部分根据建筑形状和材料推断。"
     )
 
     bpy.ops.object.select_all(action="DESELECT")
@@ -95,8 +99,8 @@ def export_village(
     )
 
     default_notes = (
-        f"Blender 4.5 写实村落（{int(audit['closed_buildings'])} 栋闭合建筑 + 高清摄影立面与 CC0 PBR 贴图 + "
-        "独立沥青道路/围墙门楼/透贴 3D 树木/车辆）。"
+        f"Blender 4.5 场景包含 {int(audit['closed_buildings'])} 栋闭合建筑、{counts['trees']} 棵树和 "
+        f"{counts['parked_cars']} 辆车。各机位共用三维结构与固定材质，遮挡处的细节由程序推断。"
     )
     meta = {
         "code": out_glb.stem,
@@ -104,6 +108,7 @@ def export_village(
         "kind": "photo_completed_village",
         "map_id": str(spec.get("map_id") or ("VILLAGE_CN" if out_glb.stem == "VILLAGE_BLENDER" else out_glb.stem)),
         "building_count": int(audit["closed_buildings"]),
+        "modeled_objects": counts,
         "preserve_scale": True,
         "source_image": src_name,
         "camera": spec["camera"],

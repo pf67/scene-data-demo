@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image
 from ground import ground_anchors, make_ground
+from photo_projectors import depth_size, fully_visible, rasterize_depth
 
 
 def building_faces(roof, rise, hip=False):
@@ -43,39 +44,16 @@ def building_faces(roof, rise, hip=False):
 
 
 def visibility_buffer(cam, faces):
-    # Interpolate inverse camera-space Z over each projected triangle.
-    scale = 640 / max(cam.size)
-    width, height = np.maximum(1, np.ceil(cam.size * scale).astype(int))
-    buffer = np.full((height, width), np.inf, np.float32)
-    for face, _ in faces:
-        uv, z = cam.pixels(face)
-        if np.min(z) <= .01:
-            continue
-        uv *= scale
-        for i in range(1, len(face) - 1):
-            idx = [0, i, i + 1]
-            tri = uv[idx]
-            lo = np.maximum(0, np.floor(tri.min(0))).astype(int)
-            hi = np.minimum([width - 1, height - 1], np.ceil(tri.max(0))).astype(int)
-            if (hi < lo).any():
-                continue
-            a, b, c = tri
-            edges = np.stack([b - a, c - a], axis=1)
-            if abs(np.linalg.det(edges)) < 1e-6:
-                continue
-            y, x = np.mgrid[lo[1]:hi[1] + 1, lo[0]:hi[0] + 1]
-            weights = (np.stack([x + .5, y + .5], -1) - a) @ np.linalg.inv(edges).T
-            w = np.dstack([1 - weights.sum(2), weights])
-            inside = w.min(2) >= 0
-            local = buffer[lo[1]:hi[1] + 1, lo[0]:hi[0] + 1]
-            local[inside] = np.minimum(local[inside], 1 / (w[inside] @ (1 / z[idx])))
-    return buffer, scale
+    size = depth_size(cam)
+    triangles = np.asarray([[face[0], face[i], face[i + 1]]
+                            for face, _ in faces for i in range(1, len(face) - 1)]).reshape(-1, 3, 3)
+    depth, _ = rasterize_depth(cam, triangles, size)
+    return depth, size / cam.size
 
 
-def photo_for_face(face, normal, cameras, buffers):
+def photo_for_face(face, normal, cameras, buffers, priors=None):
     best, score = None, 0
     center = face.mean(0)
-    probes = np.vstack([center, .72 * face + .28 * center])
     for source, cam in cameras.items():
         delta = cam.eye - center
         distance = np.linalg.norm(delta)
@@ -85,14 +63,37 @@ def photo_for_face(face, normal, cameras, buffers):
         uv, depth = cam.pixels(face)
         if np.min(depth) <= .01 or (uv < 0).any() or (uv > cam.size).any():
             continue
-        zbuf, scale = buffers[source]
-        pixels, z = cam.pixels(probes)
-        xy = np.clip((pixels * scale).astype(int), 0, np.array(zbuf.shape[::-1]) - 1)
-        visible = np.mean(z <= zbuf[xy[:, 1], xy[:, 0]] + np.maximum(.15, .012 * z))
-        weight = visible * cosine * (cam.k[1, 1] / distance) ** 2
-        if visible == 1 and weight > score:
-            best, score = cam, weight
+        weight = cosine * (cam.k[1, 1] / distance) ** 2
+        if weight <= score or not fully_visible(uv, depth, buffers[source]):
+            continue
+        if source in (priors or {}):
+            probes = subdivide(face, 2).reshape(-1, 3, 3).mean(axis=1)
+            pixels, z = cam.pixels(probes)
+            minimum = .84 if abs(normal[1]) < .1 else .70
+            if cosine < .22 or np.mean(priors[source].check(pixels, z, normal, cam.size)) < minimum:
+                continue
+        best, score = cam, weight
     return best
+
+
+def visible_texels(face, normal, cam, uv, buffer):
+    """Keep all four bilinear taps clear of closer walls, including at grazing angles."""
+    depth, scale = buffer
+    # Inverse depth varies linearly across a plane. Compare against the
+    # plane at each depth sample, not against Z at a different pixel.
+    distance = (face[0] - cam.eye) @ normal
+    if abs(distance) < 1e-8:
+        return np.zeros(len(uv), bool)
+    plane = np.linalg.solve(cam.k.T, cam.r @ normal) / distance
+    dx, dy = plane[:2] / scale
+    sample = np.floor(uv * scale - .5).astype(int)
+    visible = np.ones(len(uv), bool)
+    for i, j in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        x = np.clip(sample[:, 0] + i, 0, depth.shape[1] - 1)
+        y = np.clip(sample[:, 1] + j, 0, depth.shape[0] - 1)
+        inv_z = (x + .5) * dx + (y + .5) * dy + plane[2]
+        visible &= inv_z >= 1 / (depth[y, x] + .01)
+    return visible
 
 
 class SurfaceAtlas:
@@ -127,7 +128,31 @@ class SurfaceAtlas:
             pbr["baseColorTexture"] = {"index": self.glb.texture(page)}
 
 
-def bake_face(face, normal, vertices, cameras, buffers, images, variation, supplements, priors=None, material_bank=None):
+def opposite_roof_tile(face, local_uv, donor, images):
+    """Mirror a verified slope across the ridge, preserving its eave-to-ridge orientation."""
+    other, cam = donor
+    # Match both shared ridge endpoints. Reversed shell winding must not flip
+    # the gutter onto the ridge or move a row of tiles sideways.
+    ridge = face[:, 1] > face[:, 1].mean()
+    for oriented in (other, other[::-1]):
+        for i in range(4):
+            ordered = np.roll(oriented, i, axis=0)
+            if not np.array_equal(ordered[ridge], face[ridge]):
+                continue
+            source = cam.pixels(ordered)[0].astype(np.float32) - .5
+            target = np.float32(local_uv * (SurfaceAtlas.tile - 1))
+            if (abs(cv2.contourArea(source)) < 64 or not cv2.isContourConvex(source)
+                    or not cv2.isContourConvex(target)):
+                return None
+            source += .04 * (source.mean(0) - source)
+            transform = cv2.getPerspectiveTransform(source, target)
+            return cv2.warpPerspective(images[cam.source], transform, (SurfaceAtlas.tile,) * 2,
+                                       borderMode=cv2.BORDER_REPLICATE)
+    return None
+
+
+def bake_face(face, normal, vertices, cameras, buffers, images, variation, supplements, priors=None,
+              material_bank=None, roof_donor=None):
     wall = abs(normal[1]) < .1
     axis = np.cross([0, 1, 0], normal) if wall else face[1] - face[0]
     axis /= np.linalg.norm(axis)
@@ -157,6 +182,10 @@ def bake_face(face, normal, vertices, cameras, buffers, images, variation, suppl
         colors = np.uint8(np.clip(tone[:, :, None] + [5, 2, -2], 0, 255))
     if material_bank:
         colors = material_bank.fill(face, normal, variation, u, v, colors)
+    if roof_donor is not None:
+        tile = opposite_roof_tile(face, (local - lo) / (hi - lo), roof_donor, images)
+        if tile is not None:
+            colors = tile
     roof_fallback = colors.copy() if not wall and material_bank and material_bank.roofs else None
     scores = np.zeros(u.shape)
     for source, cam in cameras.items():
@@ -164,18 +193,21 @@ def bake_face(face, normal, vertices, cameras, buffers, images, variation, suppl
         cosine = normal @ delta / np.linalg.norm(delta)
         if cosine <= .17:
             continue
-        uv, z = cam.pixels(world.reshape(-1, 3))
-        zbuf, scale = buffers[source]
-        indices = np.clip((uv * scale).astype(int), 0, np.array(zbuf.shape[::-1]) - 1)
-        front = (z > .01) & (z <= zbuf[indices[:, 1], indices[:, 0]] + np.maximum(.18, .009*z))
-        inside = (uv >= 0).all(1) & (uv < cam.size - 1).all(1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            uv, z = cam.pixels(world.reshape(-1, 3))
+        inside = (z > .01) & (uv >= .5).all(1) & (uv <= cam.size - .5).all(1)
+        uv[~inside] = 0
+        front = visible_texels(face, normal, cam, uv, buffers[source])
         if source in (priors or {}):
             front &= priors[source].check(uv,z,normal,cam.size)
         score = cosine * cam.k[1, 1] / np.maximum(z, .01)
         use = ((front & inside) & (score > scores.ravel())).reshape(u.shape)
         if not use.any():
             continue
-        mapped = cv2.remap(images[source], uv.astype(np.float32).reshape(*u.shape, 2), None, cv2.INTER_LINEAR)
+        # Camera and glTF coordinates refer to the image edges. OpenCV puts
+        # the first sample at (0, 0), half a pixel inside the same image.
+        mapped = cv2.remap(images[source], uv.astype(np.float32).reshape(*u.shape, 2) - .5, None,
+                           cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         colors[use] = mapped[use]
         scores[use] = score.reshape(u.shape)[use]
     polygon = np.zeros(u.shape, np.uint8)
@@ -274,7 +306,7 @@ class Glb:
         if lossless:
             image.save(out, format="PNG", compress_level=3)
         else:
-            image.save(out, format="JPEG", quality=91)
+            image.save(out, format="JPEG", quality=95, subsampling=0)
         index = self.add("images", {"bufferView": self.buffer(out.getvalue()), "mimeType": "image/png" if lossless else "image/jpeg"})
         return self.add("textures", {"source": index})
 
@@ -323,6 +355,29 @@ def subdivide(face, levels):
     return triangles.reshape(-1, 3)
 
 
+def projection_levels(shell, sources, tolerance=.5):
+    """Refine the whole shell together so every shared edge stays watertight."""
+    levels = 2
+    # Bound a single shell to 4096 triangles, including large polygonal outlines.
+    triangles = sum(len(face) - 2 for face, _ in shell)
+    for (face, _), cam in zip(shell, sources):
+        if cam is None:
+            continue
+        while triangles * 4 ** (levels + 1) <= 4096:
+            pixels, depth = cam.pixels(subdivide(face, levels))
+            uv = pixels.reshape(-1, 3, 2)
+            z = depth.reshape(-1, 3)
+            # At the spatial midpoint the true perspective UV uses depth
+            # weights, whereas the exported glTF linearly interpolates UVs.
+            lengths = np.linalg.norm(uv - np.roll(uv, 1, axis=1), axis=2)
+            neighbor = np.roll(z, 1, axis=1)
+            error = lengths * np.abs(z - neighbor) / (2 * (z + neighbor))
+            if error.max() <= tolerance:
+                break
+            levels += 1
+    return levels
+
+
 def export_scene(path, plan, cameras, photos, roofs, ground_dir=None, ground_masks=None, supplements=(), priors=None, marks=None):
     first = next(iter(cameras.values()))
     direction = first.r[2]
@@ -368,23 +423,19 @@ def export_scene(path, plan, cameras, photos, roofs, ground_dir=None, ground_mas
     reviewed_by_view=defaultdict(int)
     coping = glb.material("Roof coping",[.42,.34,.27]) if roofs and any(m.data.get("eaves") for m in marks.values()) else None
     counts = {"photoFaces": 0, "partialFaces": 0, "inferredFaces": 0}
+    refined_shells = 0
     novel = {"buildingFaces":0,"openingFrames":0,"byView":{v.camera.source:0 for v in supplements}}
     detail_material = None
     for variation, (b, shell, roof) in enumerate(zip(plan["buildings"], surfaces, roofs)):
         groups = defaultdict(list)
         mappings=mapped[variation]
-        for face, normal in shell:
-            cam = photo_for_face(face, normal, cameras, buffers)
-            if cam and cam.source in (priors or {}):
-                probes = subdivide(face,2).reshape(-1,3,3).mean(axis=1)
-                uv,z = cam.pixels(probes)
-                cosine = normal @ (cam.eye-face.mean(0)) / np.linalg.norm(cam.eye-face.mean(0))
-                minimum = .84 if abs(normal[1])<.1 else .70
-                if cosine<.22 or np.mean(priors[cam.source].check(uv,z,normal,cam.size)) < minimum:
-                    cam = None
-            # A projective photo warp is nonlinear in world coordinates. Subdivide
-            # visible faces to reduce affine UV interpolation error when orbiting.
-            vertices = subdivide(face, 2)
+        sources = [photo_for_face(face, normal, cameras, buffers, priors) for face, normal in shell]
+        levels = projection_levels(shell, sources)
+        refined_shells += int(levels > 2)
+        # building_faces appends the two slopes followed by the two gable ends.
+        slopes = (len(shell) - 4, len(shell) - 3) if b.get("ridgeRiseM") and not material_bank.roofs else ()
+        for index, ((face, normal), cam) in enumerate(zip(shell, sources)):
+            vertices = subdivide(face, levels)
             reviewed=None
             for mapping in mappings:
                 coords=mapping.texture(face,normal,vertices)
@@ -418,7 +469,13 @@ def export_scene(path, plan, cameras, photos, roofs, ground_dir=None, ground_mas
                 material, tex = underside, np.zeros((len(vertices), 2))
                 counts["inferredFaces"] += 1
             else:
-                tile, uv, observed, samples, details = bake_face(face, normal, vertices, cameras, buffers, images, variation, supplements, priors, material_bank)
+                donor = None
+                if index in slopes:
+                    other = slopes[1] if index == slopes[0] else slopes[0]
+                    if sources[other] is not None:
+                        donor = shell[other][0], sources[other]
+                tile, uv, observed, samples, details = bake_face(
+                    face, normal, vertices, cameras, buffers, images, variation, supplements, priors, material_bank, donor)
                 material, tex = atlas.put(tile, uv)
                 counts["partialFaces" if observed > 0 else "inferredFaces"] += 1
                 if any(samples):
@@ -436,6 +493,7 @@ def export_scene(path, plan, cameras, photos, roofs, ground_dir=None, ground_mas
         glb.mesh(b["id"], groups)
     atlas.finish()
     counts["surfaceDetail"] = {"wallDonors":len(material_bank.walls or material_bank.patches), "inferredWalls":material_bank.used,
+                               "refinedShells":refined_shells,
                                "reviewedFaces":sum(reviewed_by_view.values()), "reviewedFacesByView":dict(reviewed_by_view),
                                "inferredRidges":inferred_ridges,
                                "context":add_context(glb, plan, cameras, roofs, marks, marked_materials, material_bank),

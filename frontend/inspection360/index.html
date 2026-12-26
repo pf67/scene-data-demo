@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>航拍建模 · 360° 环绕检查</title>
+  <style>
+    * { box-sizing: border-box }
+    body { background: #141816; color: #edf2ed; margin: 0; font: 15px/1.5 system-ui, "Microsoft YaHei", sans-serif }
+    main { margin: auto; max-width: 1450px; padding: clamp(14px,2.5vw,38px) }
+    header, nav, .row, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 9px }
+    header, nav, footer { justify-content: space-between }
+    h1 { font-size: clamp(21px,2.3vw,30px); font-weight: 600; margin: 0 }
+    p { color: #b8c5bd; margin: 6px 0 14px }
+    button, a { font: inherit; color: #e3ebe3; border: 1px solid #48554e; background: transparent;
+      padding: 6px 13px; border-radius: 8px; cursor: pointer; text-decoration: none }
+    button:hover, a:hover { border-color: #ddff83 }
+    button[aria-pressed=true] { color: #1c230c; background: #ddff83; border-color: #ddff83 }
+    .viewer { margin: 0 auto 12px; position: relative; width: min(100%,113vh); aspect-ratio: 1.6;
+      background: #222c26; border-radius: 9px; overflow: hidden; cursor: ew-resize; touch-action: pan-y; user-select: none }
+    img { width: 100%; height: 100%; display: block; object-fit: contain; pointer-events: none }
+    output, .caption { position: absolute; background: #121914da; color: white; border-radius: 5px; padding: 5px 12px; top: 14px }
+    output { left: 14px; color: #deff8a; font: 600 19px ui-monospace,monospace }
+    .caption { right: 14px; font-size: 13px }
+    .scrub { width: min(100%,113vh); display: block; accent-color: #cdf478; margin: 10px auto 14px; cursor: ew-resize }
+    .tools { width: min(100%,113vh); margin: auto }
+    footer { margin-top: 14px; padding-top: 15px; border-top: 1px solid #3c463e }
+    small { color: #b7c2ba }
+    a { color: #deff8a }
+    @media (max-width: 740px) {
+      button, a { padding: 4px 8px }
+      .caption { display: none }
+      footer { align-items: start }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>航拍重建 · 360° 环绕检查</h1>
+      <div class="row" id="sites" role="group" aria-label="选择场景"></div>
+    </header>
+    <p>左右拖动画面或按方向键转动。每 15° 一张，共 24 个机位。所有画面均由 Blender 直接渲染三维模型。</p>
+    <section class="viewer" aria-label="环绕模型" tabindex="0">
+      <img draggable="false" alt="三维场景环绕渲染">
+      <output></output>
+      <span class="caption">固定材质 · 无整图投影</span>
+    </section>
+    <div class="tools">
+      <input class="scrub" type="range" min="0" max="23" step="1" value="12" aria-label="环绕角度">
+      <nav aria-label="环绕机位">
+        <div class="row">
+          <button data-n="0">正面</button><button data-n="6">右侧</button>
+          <button data-n="12">背面</button><button data-n="18">左侧</button>
+        </div>
+        <div class="row">
+          <button id="prev" aria-label="前一机位">←</button><button id="play">自动环绕</button>
+          <button id="next" aria-label="后一机位">→</button>
+        </div>
+      </nav>
+      <footer>
+        <strong id="counts"></strong>
+        <div class="row">
+          <a id="street" target="_blank" rel="noopener">街道近景</a>
+          <a id="editor" target="_blank" rel="noopener">打开三维工作台 ↗</a>
+        </div>
+      </footer>
+      <p><small>环绕图采用离线光线追踪，工作台采用实时光照，阴影与色调有所不同。看不到的立面、门窗位置和部分物体形状由程序推断。</small></p>
+    </div>
+  </main>
+  <script src="preview.js"></script>
+</body>
+</html>
