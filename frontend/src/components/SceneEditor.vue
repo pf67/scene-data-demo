@@ -48,6 +48,10 @@ import { createWeatherSurfaces } from "../utils/weatherSurfaces";
 import { createWetReflection } from "../utils/wetReflection";
 import { createStreetLighting } from "../utils/streetLighting";
 import { rememberWeather, restoreWeather } from "../utils/weatherSession";
+import {
+  createSceneDetailDressing,
+  type SceneDetailDressingController,
+} from "../utils/sceneDetailDressing";
 import type { BuildResult, OrbitCamera } from "../api/builder";
 import {
   classifySceneMeshes,
@@ -137,6 +141,18 @@ const loadedMeta = ref<LoadedSceneMeta>({});
 const lighting = reactive<SceneLightingState>({ ...LIGHTING_PRESETS.day });
 let atmosphere = resolveAtmosphere(lighting);
 const lightingMode = ref<LightingMode>("relight_all");
+// Extra street props can duplicate details already captured in the photo.
+// Let the user opt in independently without changing the relit scene.
+const relitDetails = ref(true);
+const projectedDetails = ref(false);
+const detailPreference = () =>
+  loadedMeta.value.modeledObjects || (loadedMeta.value.projectedPbr && lightingMode.value === "match_object")
+    ? projectedDetails : relitDetails;
+const detailDressingEnabled = computed({
+  get: () => detailPreference().value,
+  set: (enabled: boolean) => { detailPreference().value = enabled; },
+});
+const ambientMotionEnabled = ref(true);
 const clickPlaceMode = ref(false);
 const groundAlign = ref(true);
 const pendingPlaceCode = ref("");
@@ -232,6 +248,8 @@ let bloomPass: UnrealBloomPass | null = null;
 let outputPass: OutputPass | null = null;
 let photoGradePass: ShaderPass | null = null;
 let weatherParticles: ReturnType<typeof createWeatherParticleSystem> | null = null;
+let sceneDetailDressing: SceneDetailDressingController | null = null;
+let lastTickTime = performance.now();
 
 class SceneGTAOPass extends GTAOPass {
   render(
@@ -339,8 +357,9 @@ function invalidateLightingCache(reflection = true): void {
 function renderFrame(activeCam: THREE.PerspectiveCamera): void {
   if (!scene || !renderer) return;
   applyFog(activeCam);
-  const moving = !!gizmo?.dragging || exporting.value;
-  if (moving) invalidateLightingCache();
+  const moving = !!gizmo?.dragging || (detailDressingEnabled.value && ambientMotionEnabled.value)
+    || exporting.value;
+  if (moving) invalidateLightingCache(!!gizmo?.dragging || exporting.value);
   const flatRoad = !!loadedMeta.value.modeledObjects || !!ground;
   wetReflection?.render(renderer, scene, activeCam,
     flatRoad && usePostProcessing() ? atmosphere.wet : 0,
@@ -443,10 +462,41 @@ function shouldCastSceneShadow(name: string): boolean {
   );
 }
 
+function clearSceneDetailDressing(): void {
+  if (sceneDetailDressing && scene) scene.remove(sceneDetailDressing.group);
+  sceneDetailDressing?.dispose();
+  sceneDetailDressing = null;
+}
+
+function rebuildSceneDetailDressing(): void {
+  clearSceneDetailDressing();
+  if (!scene || !sceneBase) return;
+  sceneDetailDressing = markRaw(
+    createSceneDetailDressing(sceneBase, {
+      sampleHeight: surfaceYAt,
+    }),
+  );
+  scene.add(sceneDetailDressing.group);
+}
+
+function stepSceneDetailDressing(dtSec: number): void {
+  sceneDetailDressing?.update(dtSec, {
+    motionEnabled: ambientMotionEnabled.value && detailDressingEnabled.value,
+    windFactor: (lighting.weather ?? "clear") === "clear" ? 0.35 : 0.65 + (lighting.rain_intensity ?? 0) * 0.9,
+    duskFactor: atmosphere.dusk,
+    nightMode: Boolean(lighting.night_mode),
+    obstacles: placed.value.map((p) => ({
+      x: p.object3d.position.x,
+      z: p.object3d.position.z,
+      radius: 4.2,
+    })),
+  });
+}
+
 function applyLighting(): void {
   if (!sun || !ambientLight || !scene) return;
   atmosphere = resolveAtmosphere(lighting);
-  const { night: isNight, dusk: duskFactor } = atmosphere;
+  const { night: isNight, dusk: duskFactor, wet: wetness } = atmosphere;
   const splatMode = lightingMode.value === "splat_hybrid" && !!sceneSplat && hasSplat.value;
   const matchObject = lightingMode.value === "match_object";
   const envUnlit = matchObject && !loadedMeta.value.projectedPbr;
@@ -491,7 +541,7 @@ function applyLighting(): void {
   }
   weatherField?.rebuild(sceneBase);
   streetAvailable.value = !!weatherField?.street;
-  if (weatherField) streetLighting?.set(weatherField.mounts, !splatMode && !matchObject, isNight, duskFactor);
+  if (weatherField) streetLighting?.set(weatherField.mounts, !splatMode && !matchObject && !detailDressingEnabled.value, isNight, duskFactor);
   if (sceneBase) {
     const originalColors = sceneBase.userData.global_surface === true || !!photoProjectors;
     sceneBase.traverse((child) => {
@@ -556,6 +606,12 @@ function applyLighting(): void {
     for (const item of placed.value) weatherSurfaces?.attach(item.object3d, item.kind === "equipment");
   }
   weatherParticles?.set(lighting.weather ?? "clear", lighting.rain_intensity ?? 0, isNight);
+  sceneDetailDressing?.applyLighting({
+    enabled: detailDressingEnabled.value && !envUnlit && !splatMode,
+    duskFactor: envUnlit || splatMode ? 0 : duskFactor,
+    nightMode: isNight && !envUnlit && !splatMode,
+    wetness: envUnlit || splatMode ? 0 : wetness,
+  });
 }
 
 function lightingPreset(preset: LightingPresetId): void {
@@ -587,6 +643,8 @@ function deselectItem(): void {
 
 watch(lighting, applyLighting, { deep: true });
 watch(lightingMode, applyLighting);
+watch(detailDressingEnabled, applyLighting);
+watch(ambientMotionEnabled, () => stepSceneDetailDressing(0));
 watch([inspectorTab, selectedId], syncGizmoVisibility);
 
 function disposeObject(root: THREE.Object3D): void {
@@ -635,6 +693,7 @@ function buildGround(): void {
   sceneLoadSeq += 1;
   splatLoadSeq += 1;
   clearSceneSplat();
+  clearSceneDetailDressing();
   photoProjectors?.dispose();
   photoProjectors = null;
   loadedMeta.value = {};
@@ -892,6 +951,7 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
     }
 
     sceneReady.value = true;
+    rebuildSceneDetailDressing();
     applyLighting();
     if (!keepView) cameraView("photo");
     fitShadowCamera();
@@ -922,6 +982,17 @@ function resetFlatGround(): void {
   applyLighting();
   cameraView("photo");
   fitShadowCamera();
+}
+
+function surfaceYAt(x: number, z: number): number | null {
+  const targets = [sceneBase, ground].filter(Boolean) as THREE.Object3D[];
+  if (!targets.length) return null;
+  const ray = new THREE.Raycaster(new THREE.Vector3(x, 500, z), new THREE.Vector3(0, -1, 0));
+  for (const hit of ray.intersectObjects(targets, true)) {
+    const n = hit.face?.normal.clone().transformDirection(hit.object.matrixWorld);
+    if (!n || n.y > 0.35) return hit.point.y;
+  }
+  return null;
 }
 
 function stopCameraMotion(): void {
@@ -1089,6 +1160,7 @@ function captureRedrawBundle(): RedrawCaptureBundle | null {
       const prevFog = scene.fog;
       const prevSky = skyDome?.visible ?? false;
       const prevParticles = weatherParticles?.group.visible ?? false;
+      const prevDetails = sceneDetailDressing?.group.visible ?? false;
       const prevLamps = streetLighting?.group.visible ?? false;
       const prevGrid = gridHelper?.visible ?? false;
       const prevSplat = sceneSplat?.visible ?? false;
@@ -1128,6 +1200,7 @@ function captureRedrawBundle(): RedrawCaptureBundle | null {
         scene.fog = null;
         if (skyDome) skyDome.visible = false;
         if (weatherParticles) weatherParticles.group.visible = false;
+        if (sceneDetailDressing) sceneDetailDressing.group.visible = false;
         if (streetLighting) streetLighting.group.visible = false;
         if (gridHelper) gridHelper.visible = false;
         if (sceneSplat) sceneSplat.visible = false;
@@ -1146,6 +1219,7 @@ function captureRedrawBundle(): RedrawCaptureBundle | null {
         scene.fog = prevFog;
         if (skyDome) skyDome.visible = prevSky;
         if (weatherParticles) weatherParticles.group.visible = prevParticles;
+        if (sceneDetailDressing) sceneDetailDressing.group.visible = prevDetails;
         if (streetLighting) streetLighting.group.visible = prevLamps;
         if (gridHelper) gridHelper.visible = prevGrid;
         if (sceneSplat) sceneSplat.visible = prevSplat;
@@ -1654,6 +1728,7 @@ function initThree(): void {
   camera.lookAt(0, 1, 0);
 
   renderer = markRaw(new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }));
+  renderer.localClippingEnabled = true;
   const pixelRatio = Math.min(window.devicePixelRatio, 2);
   renderer.setPixelRatio(pixelRatio);
   renderer.setSize(width, height, false);
@@ -1794,7 +1869,7 @@ function initThree(): void {
   });
   resizeObserver.observe(canvasHost.value);
 
-  let lastTickTime = performance.now();
+  lastTickTime = performance.now();
   const tick = () => {
     animationHandle = requestAnimationFrame(tick);
     const now = performance.now();
@@ -1808,6 +1883,7 @@ function initThree(): void {
     if (!exporting.value && scene && camera) {
       weatherClock.value += elapsed;
       photoProjectors?.update(camera.position);
+      stepSceneDetailDressing(dt);
       renderFrame(camera);
     }
   };
@@ -1833,6 +1909,7 @@ function teardownThree(): void {
   streetLighting = null;
   if (weatherParticles && scene) scene.remove(weatherParticles.group);
   if (skyDome && scene) scene.remove(skyDome);
+  clearSceneDetailDressing();
   sun?.shadow.dispose();
   if (sparkRenderer && scene) scene.remove(sparkRenderer);
   sparkRenderer?.dispose?.();
@@ -2414,9 +2491,13 @@ function setLightingModeSafe(mode: LightingMode): void {
               :projected-pbr="loadedMeta.projectedPbr"
               :lighting="lighting"
               :lighting-mode="lightingMode"
+              :detail-dressing-enabled="detailDressingEnabled"
+              :ambient-motion-enabled="ambientMotionEnabled"
               @preset="lightingPreset"
               @update-lighting="patchLighting"
               @set-lighting-mode="setLightingModeSafe"
+              @toggle-detail-dressing="detailDressingEnabled = !detailDressingEnabled"
+              @toggle-ambient-motion="ambientMotionEnabled = !ambientMotionEnabled"
             />
 
             <ExportPanel
@@ -2577,9 +2658,13 @@ function setLightingModeSafe(mode: LightingMode): void {
                 :projected-pbr="loadedMeta.projectedPbr"
                 :lighting="lighting"
                 :lighting-mode="lightingMode"
+                :detail-dressing-enabled="detailDressingEnabled"
+                :ambient-motion-enabled="ambientMotionEnabled"
                 @preset="lightingPreset"
                 @update-lighting="patchLighting"
                 @set-lighting-mode="setLightingModeSafe"
+                @toggle-detail-dressing="detailDressingEnabled = !detailDressingEnabled"
+                @toggle-ambient-motion="ambientMotionEnabled = !ambientMotionEnabled"
               />
               <ExportPanel
                 v-else-if="inspectorTab === 'export'"

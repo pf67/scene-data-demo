@@ -9,12 +9,16 @@ const props = defineProps<{
   projectedPbr?: boolean;
   lighting: SceneLightingState;
   lightingMode: LightingMode;
+  detailDressingEnabled: boolean;
+  ambientMotionEnabled: boolean;
 }>();
 
 const emit = defineEmits<{
   preset: [preset: LightingPresetId];
   updateLighting: [patch: Partial<SceneLightingState>];
   setLightingMode: [mode: LightingMode];
+  toggleDetailDressing: [];
+  toggleAmbientMotion: [];
 }>();
 
 const fogDensity = computed(() => Math.min(1, Math.max(0, props.lighting.fog_density ?? 0.25)));
@@ -186,6 +190,22 @@ function toggleNightMode(): void {
         <input :value="bloomStrength" type="range" min="0" max="1" step="0.01" @input="onRange('bloom_strength', $event)" />
         <em class="mono">{{ Math.round(bloomStrength * 100) }}%</em>
       </label>
+    </div>
+
+    <div class="weather-divider" />
+    <h3 class="mono">场景微细节与环境动效</h3>
+    <div class="mode-row two" role="group" aria-label="场景微细节控制">
+      <button type="button" :class="{ active: detailDressingEnabled }" @click="emit('toggleDetailDressing')">
+        {{ detailDressingEnabled ? "街景微细节：开" : "街景微细节：关" }}
+      </button>
+      <button
+        type="button"
+        :class="{ active: detailDressingEnabled && ambientMotionEnabled }"
+        :disabled="!detailDressingEnabled"
+        @click="emit('toggleAmbientMotion')"
+      >
+        {{ ambientMotionEnabled ? "车流飞鸟微动：开" : "车流飞鸟微动：关" }}
+      </button>
     </div>
   </section>
 </template>
