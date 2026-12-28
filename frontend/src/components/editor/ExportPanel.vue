@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Download, Save, Sparkles } from "../icons";
-import type { SceneSessionSummary } from "../../api/scene3d";
+import type { SceneCaptureItem, SceneSessionSummary } from "../../api/scene3d";
 
 defineProps<{
   standalone: boolean;
@@ -11,10 +11,14 @@ defineProps<{
   sessionMessage: string;
   exportViewCount: number;
   exportResolution: number;
+  maxOcclusionRatio: number;
+  skipOccludedFrames: boolean;
   exporting: boolean;
   exportMessage: string;
   placedCount: number;
   downloads: Array<{ task_id: string; frames: number; url: string }>;
+  captures: SceneCaptureItem[];
+  captureBusy: boolean;
   batchBusy: boolean;
   batchMessage: string;
   trainingSets: Array<{ name: string; frames?: number; has_masks?: boolean }>;
@@ -26,9 +30,12 @@ const emit = defineEmits<{
   newSession: [];
   openSession: [id: string];
   snapshot: [];
+  downloadSnapshot: [];
   openRedraw: [];
   "update:exportViewCount": [count: number];
   "update:exportResolution": [res: number];
+  "update:maxOcclusionRatio": [ratio: number];
+  "update:skipOccludedFrames": [skip: boolean];
   runExport: [];
   runBatch: [];
 }>();
@@ -76,8 +83,11 @@ function onSessionChange(event: Event): void {
 
     <section class="card">
       <h3 class="mono">画面与数据集导出</h3>
-      <button type="button" class="btn full" @click="emit('snapshot')">
-        <Download :size="14" /> 下载当前视角 PNG 截图
+      <button type="button" class="btn full" :disabled="captureBusy" @click="emit('snapshot')">
+        <Save :size="14" /> {{ captureBusy ? "保存中…" : "直存本地截图（data/captures）" }}
+      </button>
+      <button type="button" class="btn full" @click="emit('downloadSnapshot')">
+        <Download :size="14" /> 浏览器下载当前 PNG
       </button>
       <button type="button" class="btn full redraw-accent" @click="emit('openRedraw')">
         <Sparkles :size="14" /> 截图并渲染（MiniMax-H3-Image）
@@ -108,6 +118,26 @@ function onSessionChange(event: Event): void {
           <option :value="1536">1536 × 1536</option>
         </select>
       </label>
+      <label class="slider-row">
+        <span>最大遮挡阈值</span>
+        <input
+          :value="maxOcclusionRatio"
+          type="range"
+          min="0.5"
+          max="0.95"
+          step="0.05"
+          @input="emit('update:maxOcclusionRatio', ($event.target as HTMLInputElement).valueAsNumber)"
+        />
+        <em class="mono">{{ Math.round(maxOcclusionRatio * 100) }}%</em>
+      </label>
+      <label class="check-row">
+        <input
+          :checked="skipOccludedFrames"
+          type="checkbox"
+          @change="emit('update:skipOccludedFrames', ($event.target as HTMLInputElement).checked)"
+        />
+        <span>跳过全遮挡空白帧（启用 Instance ID 可见性框）</span>
+      </label>
       <button
         type="button"
         class="export-primary"
@@ -115,10 +145,21 @@ function onSessionChange(event: Event): void {
         @click="emit('runExport')"
       >
         <Download :size="15" />
-        {{ exporting ? "导出中…" : "导出多角度 PNG + VOC ZIP" }}
+        {{ exporting ? "渲染与遮挡分析中…" : "导出多角度 PNG + VOC / YOLO ZIP" }}
       </button>
       <p v-if="!placedCount" class="hint">请先在场景中放置至少 1 个装备后解锁多角度标注导出。</p>
       <p v-if="exportMessage" class="hint mono">{{ exportMessage }}</p>
+    </section>
+
+    <section class="card">
+      <h3 class="mono">最近本地直存截图 ({{ captures.length }})</h3>
+      <ul v-if="captures.length" class="dl-list">
+        <li v-for="cap in captures" :key="cap.id" class="capture-row">
+          <a :href="cap.url" target="_blank" rel="noopener">{{ cap.filename }} · {{ cap.width }}×{{ cap.height }}</a>
+          <a :href="`${cap.url}?download=1`" class="dl-sub">下载</a>
+        </li>
+      </ul>
+      <p v-else class="hint">点击顶部“保存当前画面”直接写入 data/captures/，不弹浏览器下载确认。</p>
     </section>
 
     <section class="card">
@@ -300,5 +341,30 @@ function onSessionChange(event: Event): void {
 
 .dl-list a:hover {
   text-decoration: underline;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.check-row input {
+  accent-color: var(--signal);
+}
+
+.capture-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.capture-row .dl-sub {
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 </style>

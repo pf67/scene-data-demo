@@ -28,6 +28,7 @@ const lightingDefault = {
 };
 await mkdir(path.join(DATA, 'sessions'), { recursive: true });
 await mkdir(path.join(DATA, 'exports'), { recursive: true });
+await mkdir(path.join(DATA, 'captures'), { recursive: true });
 await mkdir(path.join(DATA, 'refinements'), { recursive: true });
 await mkdir(path.join(DATA, 'redraws'), { recursive: true });
 const activeRefinements = new Set();
@@ -452,30 +453,159 @@ function makeZip(entries) {
   return Buffer.concat([...locals, directory, end]);
 }
 function xml(value) { return String(value).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[c]); }
+function parsePngBase64(raw, maxDim = 4096) {
+  if (typeof raw !== 'string' || !raw.trim()) fail('Expected PNG data');
+  const trimmed = raw.trim();
+  const b64 = trimmed.startsWith('data:image/png;base64,') ? trimmed.slice('data:image/png;base64,'.length) : trimmed;
+  const buffer = Buffer.from(b64, 'base64');
+  if (buffer.length < 24 || buffer.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') fail('Expected PNG data');
+  const width = buffer.readUInt32BE(16);
+  const height = buffer.readUInt32BE(20);
+  if (width < 1 || height < 1 || width > maxDim || height > maxDim) fail('Invalid PNG dimensions');
+  return { buffer, width, height };
+}
+async function saveCapture(input) {
+  const { buffer, width, height } = parsePngBase64(input?.image_base64 ?? input?.image);
+  const rawPrefix = typeof input?.scene_code === 'string'
+    ? input.scene_code.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40)
+    : '';
+  const prefix = rawPrefix || 'capture';
+  const id = safeName(`${prefix}_${Date.now()}_${randomUUID().slice(0, 6)}`);
+  const filename = `${id}.png`;
+  const pngPath = path.join(DATA, 'captures', filename);
+  await writeFile(pngPath, buffer);
+  const meta = {
+    id,
+    filename,
+    rel_path: `data/captures/${filename}`,
+    width,
+    height,
+    bytes: buffer.length,
+    scene_code: typeof input?.scene_code === 'string' ? input.scene_code.slice(0, 120) : '',
+    scene_label: typeof input?.scene_label === 'string' ? input.scene_label.slice(0, 150) : '',
+    lighting: input?.lighting && typeof input.lighting === 'object' ? input.lighting : null,
+    created_at: new Date().toISOString(),
+    url: `/api/scene/captures/${id}/image`,
+  };
+  await atomicJson(path.join(DATA, 'captures', `${id}.json`), meta);
+  return meta;
+}
+async function listCaptures() {
+  const captureDir = path.join(DATA, 'captures');
+  const names = (await readdir(captureDir).catch(() => [])).filter(n => n.endsWith('.json'));
+  const items = [];
+  for (const name of names) {
+    const item = await readJson(path.join(captureDir, name), null);
+    if (item && item.id) items.push(item);
+  }
+  return items.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''))).slice(0, 40);
+}
 async function exportFrames(input) {
   if (input.type !== 'scene_export') fail('This package supports scene_export only');
   const frames = input.params?.frames;
   if (!Array.isArray(frames) || !frames.length || frames.length > 24) fail('Expected 1–24 frames');
   const taskId = `scene_export_${Date.now()}_${randomUUID().slice(0, 8)}`;
   const entries = [];
-  for (const [index, frame] of frames.entries()) {
-    const png = Buffer.from(frame.image_base64 || '', 'base64');
-    if (png.length < 24 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') fail('Expected PNG data');
-    const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
-    if (width !== frame.width || height !== frame.height || width > 4096 || height > 4096) fail('PNG dimensions mismatch');
-    const name = `view_${String(index + 1).padStart(2, '0')}`;
-    const objects = (frame.objects || []).map(o => {
-      const coords = ['xmin', 'ymin', 'xmax', 'ymax'].map((k, i) => Math.round(Math.max(0, Math.min(i % 2 ? height : width, Number(o[k])))));
-      if (coords.some(v => !Number.isFinite(v))) fail('Invalid bounding box');
-      return `<object><name>${xml(o.name)}</name><pose>Unspecified</pose><truncated>0</truncated><difficult>0</difficult><bndbox><xmin>${coords[0]}</xmin><ymin>${coords[1]}</ymin><xmax>${coords[2]}</xmax><ymax>${coords[3]}</ymax></bndbox></object>`;
-    }).join('');
-    entries.push([`images/${name}.png`, png], [`annotations/${name}.xml`, Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><annotation><folder>images</folder><filename>${name}.png</filename><size><width>${width}</width><height>${height}</height><depth>3</depth></size>${objects}</annotation>`)]);
+  const classList = [];
+  for (const frame of frames) {
+    for (const o of (frame.objects || [])) {
+      const name = String(o?.name ?? '').trim();
+      if (name && !classList.includes(name)) classList.push(name);
+    }
   }
-  const meta = { task_id: taskId, frames: frames.length, created_at: new Date().toISOString(), url: `/api/scene/exports/${taskId}/download`, annotation_note: 'Projected 3D bounding boxes, not visibility masks; occlusion is not removed.' };
+  let totalObjects = 0;
+  let occludedObjects = 0;
+  let filteredOccluded = Number.isFinite(Number(input.params?.filtered_occluded_objects))
+    ? Math.max(0, Math.trunc(Number(input.params.filtered_occluded_objects)))
+    : 0;
+  let hasInstanceMaskBBox = input.params?.annotation_mode === 'instance_mask_occlusion_aware';
+  const frameSummaries = [];
+  for (const [index, frame] of frames.entries()) {
+    const { buffer: png, width, height } = parsePngBase64(frame.image_base64 || '');
+    if (width !== frame.width || height !== frame.height) fail('PNG dimensions mismatch');
+    const name = `view_${String(index + 1).padStart(2, '0')}`;
+    const yoloLines = [];
+    const frameFiltered = Number.isFinite(Number(frame.filtered_occluded_count))
+      ? Math.max(0, Math.trunc(Number(frame.filtered_occluded_count)))
+      : 0;
+    filteredOccluded += frameFiltered;
+    const objects = (frame.objects || []).map(o => {
+      const objName = String(o?.name ?? '').trim() || 'object';
+      if (!classList.includes(objName)) classList.push(objName);
+      const classId = classList.indexOf(objName);
+      const coords = ['xmin', 'ymin', 'xmax', 'ymax'].map((k, i) => {
+        const num = Number(o[k]);
+        if (!Number.isFinite(num)) fail('Invalid bounding box');
+        return Math.round(Math.max(0, Math.min(i % 2 ? height : width, num)));
+      });
+      const [xmin, ymin, xmax, ymax] = coords;
+      const occRatio = Number.isFinite(Number(o.occlusion_ratio))
+        ? Math.max(0, Math.min(1, Number(o.occlusion_ratio)))
+        : null;
+      const truncated = Number(o.truncated) ? 1 : 0;
+      const occluded = o.occluded !== undefined ? (Number(o.occluded) ? 1 : 0) : (occRatio !== null && occRatio >= 0.15 ? 1 : 0);
+      const difficult = Number(o.difficult) ? 1 : 0;
+      if (o.bbox_source === 'instance_mask') hasInstanceMaskBBox = true;
+      totalObjects += 1;
+      if (occluded) occludedObjects += 1;
+      if (xmax > xmin && ymax > ymin) {
+        const xc = ((xmin + xmax) * 0.5) / width;
+        const yc = ((ymin + ymax) * 0.5) / height;
+        const bw = (xmax - xmin) / width;
+        const bh = (ymax - ymin) / height;
+        yoloLines.push(`${classId} ${xc.toFixed(6)} ${yc.toFixed(6)} ${bw.toFixed(6)} ${bh.toFixed(6)}`);
+      }
+      const occTag = occRatio !== null ? `<occlusion_ratio>${occRatio.toFixed(4)}</occlusion_ratio>` : '';
+      return `<object><name>${xml(objName)}</name><pose>Unspecified</pose><truncated>${truncated}</truncated><occluded>${occluded}</occluded><difficult>${difficult}</difficult>${occTag}<bndbox><xmin>${xmin}</xmin><ymin>${ymin}</ymin><xmax>${xmax}</xmax><ymax>${ymax}</ymax></bndbox></object>`;
+    }).join('');
+    entries.push(
+      [`images/${name}.png`, png],
+      [`annotations/${name}.xml`, Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><annotation><folder>images</folder><filename>${name}.png</filename><size><width>${width}</width><height>${height}</height><depth>3</depth></size>${objects}</annotation>`)],
+      [`labels/${name}.txt`, Buffer.from(yoloLines.join('\n') + (yoloLines.length ? '\n' : ''))],
+    );
+    frameSummaries.push({
+      file: `${name}.png`,
+      object_count: (frame.objects || []).length,
+      filtered_occluded_count: frameFiltered,
+    });
+  }
+  entries.push(['classes.txt', Buffer.from(classList.join('\n') + (classList.length ? '\n' : ''))]);
+  const annotationMode = hasInstanceMaskBBox ? 'instance_mask_occlusion_aware' : 'projected_3d_bbox';
+  const skippedFrames = Number.isFinite(Number(input.params?.skipped_frames))
+    ? Math.max(0, Math.trunc(Number(input.params.skipped_frames)))
+    : 0;
+  const maxOccThreshold = Number.isFinite(Number(input.params?.max_occlusion_threshold))
+    ? Number(input.params.max_occlusion_threshold)
+    : null;
+  const meta = {
+    task_id: taskId,
+    frames: frames.length,
+    total_objects: totalObjects,
+    occluded_objects: occludedObjects,
+    filtered_occluded_objects: filteredOccluded,
+    skipped_frames: skippedFrames,
+    max_occlusion_threshold: maxOccThreshold,
+    annotation_mode: annotationMode,
+    formats: ['pascal_voc', 'yolo'],
+    classes: classList,
+    frame_summaries: frameSummaries,
+    created_at: new Date().toISOString(),
+    url: `/api/scene/exports/${taskId}/download`,
+    annotation_note: annotationMode === 'instance_mask_occlusion_aware'
+      ? 'Visibility-aware 2D bounding boxes measured from offscreen WebGL2 Instance-ID buffer with occlusion_ratio.'
+      : 'Projected 3D bounding boxes, not visibility masks; occlusion is not removed.',
+  };
   entries.push(['manifest.json', Buffer.from(JSON.stringify(meta, null, 2))]);
   await writeFile(path.join(DATA, 'exports', `${taskId}.zip`), makeZip(entries));
   await atomicJson(path.join(DATA, 'exports', `${taskId}.json`), meta);
-  return { task_id: taskId, status: 'completed' };
+  return {
+    task_id: taskId,
+    status: 'completed',
+    frames: frames.length,
+    total_objects: totalObjects,
+    occluded_objects: occludedObjects,
+    filtered_occluded_objects: filteredOccluded,
+  };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -547,6 +677,16 @@ const server = http.createServer(async (req, res) => {
     }
     const download = route.match(/^\/api\/scene\/exports\/([^/]+)\/download$/);
     if (download) { res.setHeader('Content-Disposition', `attachment; filename="${safeName(download[1])}.zip"`); return await file(req, res, path.join(DATA, 'exports', `${download[1]}.zip`)); }
+    if (route === '/api/scene/captures' && req.method === 'GET') return json(res, { captures: await listCaptures() });
+    if (route === '/api/scene/captures' && req.method === 'POST') return json(res, await saveCapture(await body(req, 48 * 1024 * 1024)));
+    const captureImg = route.match(/^\/api\/scene\/captures\/([^/]+)\/image$/);
+    if (captureImg && (req.method === 'GET' || req.method === 'HEAD')) {
+      const capId = safeName(captureImg[1]);
+      if (url.searchParams.get('download') === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${capId}.png"`);
+      }
+      return await file(req, res, path.join(DATA, 'captures', `${capId}.png`));
+    }
     if (route === '/api/scene/redraw/config' && req.method === 'GET') return json(res, redrawConfig());
     if (route === '/api/scene/redraw/ping' && req.method === 'POST') return json(res, await pingComfyUI((await body(req, 16 * 1024))?.url));
     if (route === '/api/scene/redraw/gateway/set-upstream' && req.method === 'POST') {

@@ -23,7 +23,12 @@ export type SceneObjectBBox = {
   ymax: number;
   pose?: string;
   truncated?: number;
+  occluded?: number;
   difficult?: number;
+  occlusion_ratio?: number;
+  visible_pixels?: number;
+  unoccluded_pixels?: number;
+  bbox_source?: "instance_mask" | "projected_3d_bbox";
 };
 
 export type SceneFrame = {
@@ -33,11 +38,16 @@ export type SceneFrame = {
   objects: SceneObjectBBox[];
   filename?: string;
   folder?: string;
+  filtered_occluded_count?: number;
 };
 
 export type SceneExportResult = {
   task_id: string;
   status: string;
+  frames?: number;
+  total_objects?: number;
+  occluded_objects?: number;
+  filtered_occluded_objects?: number;
 };
 
 export type SceneObjectState = {
@@ -123,10 +133,18 @@ export async function fetchAssets3D(reload = false): Promise<Asset3D[]> {
   return response.data?.assets ?? [];
 }
 
-/** Submit rendered multi-angle frames for image + VOC XML persistence. */
+/** Submit rendered multi-angle frames for image + Pascal VOC / YOLO ZIP persistence. */
 export async function exportSceneFrames(
   frames: SceneFrame[],
-  options: { map_id?: string; weather?: string; scene?: string } = {},
+  options: {
+    map_id?: string;
+    weather?: string;
+    scene?: string;
+    annotation_mode?: string;
+    max_occlusion_threshold?: number;
+    skipped_frames?: number;
+    filtered_occluded_objects?: number;
+  } = {},
 ): Promise<SceneExportResult> {
   const response = await postJson<ApiEnvelope<SceneExportResult>>("/api/generate", {
     task_id: `scene_export_${Date.now()}`,
@@ -137,9 +155,41 @@ export async function exportSceneFrames(
       map_id: options.map_id ?? null,
       weather: options.weather ?? null,
       scene: options.scene ?? null,
+      annotation_mode: options.annotation_mode ?? null,
+      max_occlusion_threshold: options.max_occlusion_threshold ?? null,
+      skipped_frames: options.skipped_frames ?? 0,
+      filtered_occluded_objects: options.filtered_occluded_objects ?? 0,
     },
   });
   return response.data;
+}
+
+export type SceneCaptureItem = {
+  id: string;
+  filename: string;
+  rel_path: string;
+  width: number;
+  height: number;
+  bytes: number;
+  scene_code?: string;
+  scene_label?: string;
+  created_at: string;
+  url: string;
+};
+
+export async function saveSceneCapture(payload: {
+  image_base64: string;
+  scene_code?: string;
+  scene_label?: string;
+  lighting?: Partial<SceneLightingState>;
+}): Promise<SceneCaptureItem> {
+  const response = await postJson<ApiEnvelope<SceneCaptureItem>>("/api/scene/captures", payload);
+  return response.data;
+}
+
+export async function listSceneCaptures(): Promise<SceneCaptureItem[]> {
+  const response = await getJson<ApiEnvelope<{ captures: SceneCaptureItem[] }>>("/api/scene/captures");
+  return response.data?.captures ?? [];
 }
 
 export async function listSceneSessions(): Promise<SceneSessionSummary[]> {

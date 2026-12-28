@@ -265,3 +265,127 @@ test('MiniMax-H3-Image redraw endpoints, source lookup, ping and secret isolatio
   assert.equal(list.redraws.length, 1);
   assert.equal(list.redraws[0].task_id, started.task_id);
 });
+
+test('local silent captures, session fog_density, and dual VOC + YOLO occlusion export', async t => {
+  const data = await mkdtemp(path.join(os.tmpdir(), 'scene-demo-p0-'));
+  const child = spawn(process.execPath, ['server.mjs'], {
+    cwd: root,
+    env: { ...process.env, PORT: '0', HOST: '127.0.0.1', SCENE_DATA_DIR: data, COMFYUI_URL: '' },
+    windowsHide: true,
+  });
+  t.after(async () => {
+    const closed = new Promise(resolve => child.once('close', resolve));
+    child.kill();
+    await closed;
+    await rm(data, { recursive: true, force: true });
+  });
+  const base = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Server startup timeout')), 10000);
+    child.once('error', reject);
+    child.stdout.on('data', chunk => {
+      const match = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (match) { clearTimeout(timeout); resolve(match[0]); }
+    });
+  });
+  const call = async (url, method = 'GET', input) => {
+    const res = await fetch(base + url, { method, headers: { 'Content-Type': 'application/json' }, body: input ? JSON.stringify(input) : undefined });
+    assert.equal(res.status, 200, await res.clone().text());
+    return (await res.json()).data;
+  };
+
+  // 1. Silent capture persistence & invalid PNG rejection
+  const samplePng = makeSolidPng(100, 80, 120, 140, 160);
+  const cap = await call('/api/scene/captures', 'POST', {
+    image_base64: 'data:image/png;base64,' + samplePng.toString('base64'),
+    scene_code: 'UK_VILLAGE_BLENDER',
+    scene_label: '英伦村落',
+    lighting: { azimuth: 52, elevation: 26, intensity: 4.3, ambient: 0.06, temperature: 5300, fog_density: 0 },
+  });
+  assert.ok(cap.id.startsWith('UK_VILLAGE_BLENDER_'));
+  assert.equal(cap.width, 100);
+  assert.equal(cap.height, 80);
+  assert.ok(cap.rel_path.startsWith('data/captures/'));
+  const diskCap = await readFile(path.join(data, 'captures', cap.filename));
+  assert.equal(diskCap.length, samplePng.length);
+
+  const capList = await call('/api/scene/captures');
+  assert.equal(capList.captures.length, 1);
+  assert.equal(capList.captures[0].id, cap.id);
+
+  const capImgRes = await fetch(base + cap.url);
+  assert.equal(capImgRes.status, 200);
+  assert.equal(capImgRes.headers.get('content-type'), 'image/png');
+  const capDlRes = await fetch(base + cap.url + '?download=1');
+  assert.ok(capDlRes.headers.get('content-disposition')?.includes('attachment'));
+
+  const badCapRes = await fetch(base + '/api/scene/captures', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image_base64: 'not-a-png' }),
+  });
+  assert.equal(badCapRes.status, 400);
+
+  // 2. Session persists fog_density = 0
+  const sess = await call('/api/scene/sessions', 'POST', {
+    title: 'fog-test',
+    lighting: { fog_density: 0 },
+    objects: [],
+  });
+  assert.equal(sess.lighting.fog_density, 0);
+  const fetchedSess = await call(`/api/scene/sessions/${sess.id}`);
+  assert.equal(fetchedSess.lighting.fog_density, 0);
+
+  // 3. Occlusion-aware dual Pascal VOC + YOLO export
+  const exp = await call('/api/generate', 'POST', {
+    type: 'scene_export',
+    params: {
+      annotation_mode: 'instance_mask_occlusion_aware',
+      max_occlusion_threshold: 0.85,
+      skipped_frames: 2,
+      frames: [
+        {
+          image_base64: samplePng.toString('base64'),
+          width: 100,
+          height: 80,
+          filtered_occluded_count: 1,
+          objects: [
+            {
+              name: 'Tank_model1',
+              xmin: 20,
+              ymin: 10,
+              xmax: 60,
+              ymax: 50,
+              truncated: 1,
+              occluded: 1,
+              difficult: 0,
+              occlusion_ratio: 0.4,
+              visible_pixels: 960,
+              unoccluded_pixels: 1600,
+              bbox_source: 'instance_mask',
+            },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(exp.frames, 1);
+  assert.equal(exp.total_objects, 1);
+  assert.equal(exp.occluded_objects, 1);
+  assert.equal(exp.filtered_occluded_objects, 1);
+
+  const zipBuf = Buffer.from(await (await fetch(base + `/api/scene/exports/${exp.task_id}/download`)).arrayBuffer());
+  assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+  for (const snippet of [
+    'annotations/view_01.xml',
+    'labels/view_01.txt',
+    'classes.txt',
+    '<truncated>1</truncated>',
+    '<occluded>1</occluded>',
+    '<occlusion_ratio>0.4000</occlusion_ratio>',
+    '0 0.400000 0.375000 0.400000 0.500000',
+    '"annotation_mode": "instance_mask_occlusion_aware"',
+    '"skipped_frames": 2',
+  ]) {
+    assert.ok(zipBuf.includes(Buffer.from(snippet)), `Missing ZIP snippet: ${snippet}`);
+  }
+});

@@ -26,12 +26,15 @@ import {
   fetchAssets3D,
   fetchSceneMeshes,
   getSceneSession,
+  listSceneCaptures,
   listSceneSessions,
   listTrainingSets,
   runSceneBatch,
+  saveSceneCapture,
   saveSceneSession,
   type Asset3D,
   type LightingPresetId,
+  type SceneCaptureItem,
   type SceneFrame,
   type SceneLightingState,
   type SceneMeshInfo,
@@ -40,6 +43,12 @@ import {
   type SceneSessionState,
   type SceneSessionSummary,
 } from "../api/scene3d";
+import {
+  buildOcclusionAnnotations,
+  encodeInstanceIdRgb,
+  scanInstanceIdBuffer,
+  type InstancePixelStats,
+} from "../utils/occlusionAnnotator";
 import {
   bakeEquipmentThumbnails,
   equipmentThumbnailCacheKey,
@@ -145,6 +154,10 @@ const exporting = ref(false);
 const exportMessage = ref("");
 const exportViewCount = ref(8);
 const exportResolution = ref(1024);
+const maxOcclusionRatio = ref(0.85);
+const skipOccludedFrames = ref(true);
+const captures = ref<SceneCaptureItem[]>([]);
+const captureBusy = ref(false);
 const sceneTextureName = ref("");
 const sessionId = ref("");
 const sessionTitle = ref("未命名场景");
@@ -1262,7 +1275,39 @@ function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus" 
   orbit.update();
 }
 
-function snapshot(): void {
+async function refreshCaptures(): Promise<void> {
+  try {
+    captures.value = await listSceneCaptures();
+  } catch {
+    captures.value = [];
+  }
+}
+
+async function snapshot(): Promise<void> {
+  if (!renderer || !scene || !camera || captureBusy.value) return;
+  if (gizmoHelper) gizmoHelper.visible = false;
+  captureBusy.value = true;
+  try {
+    photoProjectors?.update(camera.position);
+    renderFrame(camera);
+    const dataUrl = renderer.domElement.toDataURL("image/png");
+    const saved = await saveSceneCapture({
+      image_base64: dataUrl,
+      scene_code: activeSceneCode.value,
+      scene_label: activeSceneLabel.value,
+      lighting: { ...lighting },
+    });
+    exportMessage.value = `已直存本地：${saved.rel_path}（${saved.width}×${saved.height}）`;
+    await refreshCaptures();
+  } catch (error) {
+    exportMessage.value = `直存截图失败：${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    captureBusy.value = false;
+    syncGizmoVisibility();
+  }
+}
+
+function downloadSnapshot(): void {
   if (!renderer || !scene || !camera) return;
   if (gizmoHelper) gizmoHelper.visible = false;
   try {
@@ -1819,6 +1864,181 @@ function projectBBox(
   };
 }
 
+function createIdShaderMaterial(
+  original: THREE.Material,
+  rgb: [number, number, number],
+  tempMats: THREE.Material[],
+): THREE.ShaderMaterial {
+  const std = original as THREE.MeshStandardMaterial;
+  const tex = std.alphaMap ?? std.map ?? null;
+  const hasCutout = std.alphaTest > 0 && Boolean(tex);
+  const mat = new THREE.ShaderMaterial({
+    side: original.side,
+    toneMapped: false,
+    uniforms: {
+      uIdColor: { value: new THREE.Vector3(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255) },
+      uUseMap: { value: hasCutout ? 1 : 0 },
+      uUseAlphaOnly: { value: std.alphaMap ? 1 : 0 },
+      uCutoutMap: { value: tex },
+      uAlphaTest: { value: std.alphaTest || 0.5 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uIdColor;
+      uniform int uUseMap;
+      uniform int uUseAlphaOnly;
+      uniform sampler2D uCutoutMap;
+      uniform float uAlphaTest;
+      varying vec2 vUv;
+      void main() {
+        if (uUseMap == 1) {
+          vec4 samplePx = texture2D(uCutoutMap, vUv);
+          float alpha = uUseAlphaOnly == 1 ? samplePx.r : samplePx.a;
+          if (alpha < uAlphaTest) discard;
+        }
+        gl_FragColor = vec4(uIdColor, 1.0);
+      }
+    `,
+  });
+  tempMats.push(mat);
+  return mat;
+}
+
+function measureFrameOcclusion(
+  rendererRef: THREE.WebGLRenderer,
+  sceneRef: THREE.Scene,
+  cam: THREE.PerspectiveCamera,
+  size: number,
+  items: PlacedItem[],
+  idTarget: THREE.WebGLRenderTarget,
+  pixelBuf: Uint8Array,
+): { objects: SceneObjectBBox[]; filteredOccludedCount: number } {
+  const prevTarget = rendererRef.getRenderTarget();
+  const prevBg = sceneRef.background;
+  const prevFog = sceneRef.fog;
+  const prevSky = skyDome?.visible ?? false;
+  const prevGrid = gridHelper?.visible ?? false;
+  const prevSplat = sceneSplat?.visible ?? false;
+  const prevTone = rendererRef.toneMapping;
+  const prevExp = rendererRef.toneMappingExposure;
+  const prevClearColor = rendererRef.getClearColor(new THREE.Color());
+  const prevClearAlpha = rendererRef.getClearAlpha();
+
+  const savedMeshes: Array<{
+    mesh: THREE.Mesh;
+    material: THREE.Material | THREE.Material[];
+    visible: boolean;
+  }> = [];
+  const excludedObjects: Array<{ obj: THREE.Object3D; visible: boolean }> = [];
+  for (const child of sceneRef.children) {
+    if (child.userData.excludeFromOcclusion === true) {
+      excludedObjects.push({ obj: child, visible: child.visible });
+      child.visible = false;
+    }
+  }
+  const tempMats: THREE.Material[] = [];
+  const fallbackBoxes = items.map((item) => projectBBox(item.object3d, cam, size, size));
+
+  try {
+    const swapGroup = (root: THREE.Object3D | null | undefined, rgb: [number, number, number]) => {
+      if (!root) return;
+      root.traverse((child) => {
+        const m = child as THREE.Mesh;
+        if (!m.isMesh) return;
+        savedMeshes.push({ mesh: m, material: m.material, visible: m.visible });
+        if (m.material === shadowCatcherMat) {
+          m.visible = false;
+          return;
+        }
+        m.material = Array.isArray(m.material)
+          ? m.material.map((entry) => createIdShaderMaterial(entry, rgb, tempMats))
+          : createIdShaderMaterial(m.material, rgb, tempMats);
+      });
+    };
+
+    swapGroup(sceneBase, [0, 0, 0]);
+    swapGroup(ground, [0, 0, 0]);
+    items.forEach((item, idx) => {
+      swapGroup(item.object3d, encodeInstanceIdRgb(idx + 1));
+    });
+
+    sceneRef.background = null;
+    sceneRef.fog = null;
+    if (skyDome) skyDome.visible = false;
+    if (gridHelper) gridHelper.visible = false;
+    if (sceneSplat) sceneSplat.visible = false;
+    rendererRef.toneMapping = THREE.NoToneMapping;
+    rendererRef.toneMappingExposure = 1;
+    rendererRef.setRenderTarget(idTarget);
+    rendererRef.setClearColor(0x000000, 1);
+
+    // Pass A: all scene occluders (black) + all placed objects (unique Instance ID RGB)
+    rendererRef.clear(true, true, true);
+    rendererRef.render(sceneRef, cam);
+    rendererRef.readRenderTargetPixels(idTarget, 0, 0, size, size, pixelBuf);
+    const occludedStats = scanInstanceIdBuffer(pixelBuf, size, size, items.length, true);
+
+    // Pass B: unoccluded mask per object (hide background + other objects so occlusion_ratio is exact)
+    const prevBaseVis = sceneBase?.visible ?? false;
+    const prevGroundVis = ground?.visible ?? false;
+    const prevItemVis = items.map((item) => item.object3d.visible);
+    if (sceneBase) sceneBase.visible = false;
+    if (ground) ground.visible = false;
+    const unoccludedStats: InstancePixelStats[] = [];
+
+    try {
+      for (let idx = 0; idx < items.length; idx += 1) {
+        items.forEach((entry, j) => {
+          entry.object3d.visible = j === idx && (prevItemVis[j] ?? true);
+        });
+        rendererRef.clear(true, true, true);
+        rendererRef.render(sceneRef, cam);
+        rendererRef.readRenderTargetPixels(idTarget, 0, 0, size, size, pixelBuf);
+        const single = scanInstanceIdBuffer(pixelBuf, size, size, items.length, true);
+        unoccludedStats.push(single[idx]);
+      }
+    } finally {
+      if (sceneBase) sceneBase.visible = prevBaseVis;
+      if (ground) ground.visible = prevGroundVis;
+      items.forEach((entry, j) => {
+        entry.object3d.visible = prevItemVis[j] ?? true;
+      });
+    }
+
+    return buildOcclusionAnnotations({
+      items: items.map((item, idx) => ({ name: item.code, fallbackBBox: fallbackBoxes[idx] })),
+      occludedStats,
+      unoccludedStats,
+      width: size,
+      height: size,
+      maxOcclusionRatio: maxOcclusionRatio.value,
+      minVisiblePixels: 16,
+    });
+  } finally {
+    for (const entry of savedMeshes) {
+      entry.mesh.material = entry.material;
+      entry.mesh.visible = entry.visible;
+    }
+    for (const entry of excludedObjects) entry.obj.visible = entry.visible;
+    for (const mat of tempMats) mat.dispose();
+    sceneRef.background = prevBg;
+    sceneRef.fog = prevFog;
+    if (skyDome) skyDome.visible = prevSky;
+    if (gridHelper) gridHelper.visible = prevGrid;
+    if (sceneSplat) sceneSplat.visible = prevSplat;
+    rendererRef.toneMapping = prevTone;
+    rendererRef.toneMappingExposure = prevExp;
+    rendererRef.setClearColor(prevClearColor, prevClearAlpha);
+    rendererRef.setRenderTarget(prevTarget);
+  }
+}
+
 async function runExport(): Promise<void> {
   const rendererRef = renderer;
   const sceneRef = scene;
@@ -1829,13 +2049,23 @@ async function runExport(): Promise<void> {
     return;
   }
   exporting.value = true;
-  exportMessage.value = "正在渲染多角度视图…";
+  exportMessage.value = "正在渲染多角度视图并分析可见性遮挡…";
   const size = exportResolution.value;
   const previousSize = rendererRef.getSize(new THREE.Vector2());
   const previousRatio = rendererRef.getPixelRatio();
   const previousPosition = cam.position.clone();
   const previousQuaternion = cam.quaternion.clone();
   const previousAspect = cam.aspect;
+  const idTarget = new THREE.WebGLRenderTarget(size, size, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    format: THREE.RGBAFormat,
+    type: THREE.UnsignedByteType,
+    colorSpace: THREE.NoColorSpace,
+    depthBuffer: true,
+    samples: 0,
+  });
+  const pixelBuf = new Uint8Array(size * size * 4);
   try {
     rendererRef.setPixelRatio(1);
     rendererRef.setSize(size, size, false);
@@ -1849,13 +2079,15 @@ async function runExport(): Promise<void> {
 
     const frames: SceneFrame[] = [];
     const count = exportViewCount.value;
+    let skippedFrames = 0;
+    const focus = new THREE.Box3();
+    for (const item of placed.value) focus.expandByObject(item.object3d);
+    const center = focus.getCenter(new THREE.Vector3());
+    const radius = Math.max(28, focus.getSize(new THREE.Vector3()).length() * 1.2);
+    const height = center.y + radius * 0.65;
+
     for (let index = 0; index < count; index += 1) {
       const azimuth = (index / count) * Math.PI * 2;
-      const focus = new THREE.Box3();
-      for (const item of placed.value) focus.expandByObject(item.object3d);
-      const center = focus.getCenter(new THREE.Vector3());
-      const radius = Math.max(28, focus.getSize(new THREE.Vector3()).length() * 1.2);
-      const height = center.y + radius * 0.65;
       cam.position.set(center.x + radius * Math.cos(azimuth), height, center.z + radius * Math.sin(azimuth));
       cam.lookAt(center);
       cam.updateMatrixWorld();
@@ -1864,27 +2096,47 @@ async function runExport(): Promise<void> {
 
       const dataUrl = rendererRef.domElement.toDataURL("image/png");
       const image_base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
-      const objects: SceneObjectBBox[] = placed.value.map((item) => ({
-        name: item.code,
-        ...projectBBox(item.object3d, cam, size, size),
-      }));
+      const { objects, filteredOccludedCount } = measureFrameOcclusion(
+        rendererRef,
+        sceneRef,
+        cam,
+        size,
+        placed.value,
+        idTarget,
+        pixelBuf,
+      );
+      if (skipOccludedFrames.value && objects.length === 0) {
+        skippedFrames += 1;
+        continue;
+      }
       frames.push({
         image_base64,
         width: size,
         height: size,
         objects,
-        filename: `view_${String(index + 1).padStart(2, "0")}`,
+        filtered_occluded_count: filteredOccludedCount,
+        filename: `view_${String(frames.length + 1).padStart(2, "0")}`,
         folder: "scene_export",
       });
     }
 
-    exportMessage.value = "正在提交导出任务…";
-    const result = await exportSceneFrames(frames);
-    exportMessage.value = `已提交 ${frames.length} 帧，任务 ${result.task_id}`;
+    if (!frames.length) {
+      exportMessage.value = "所有视角装备均超出遮挡阈值，请调高最大遮挡阈值或调整装备摆放位置。";
+      return;
+    }
+
+    exportMessage.value = "正在提交双格式标注导出任务…";
+    const result = await exportSceneFrames(frames, {
+      annotation_mode: "instance_mask_occlusion_aware",
+      max_occlusion_threshold: maxOcclusionRatio.value,
+      skipped_frames: skippedFrames,
+    });
+    exportMessage.value = `已导出 ${frames.length} 帧 · 有效目标 ${result.total_objects ?? 0} 个 · 过滤遮挡 ${result.filtered_occluded_objects ?? 0} 个 · 跳过空帧 ${skippedFrames} 帧`;
     emit("exported", result.task_id);
   } catch (error) {
     exportMessage.value = `导出失败：${error instanceof Error ? error.message : String(error)}`;
   } finally {
+    idTarget.dispose();
     syncGizmoVisibility();
     rendererRef.setPixelRatio(previousRatio);
     rendererRef.setSize(previousSize.x, previousSize.y, false);
@@ -2431,6 +2683,7 @@ async function bootstrap(): Promise<void> {
     }
     refreshEquipmentThumbnails();
     await refreshSessions();
+    await refreshCaptures();
     await refreshTrainingSets();
     await refreshSceneMeshes();
     await activateRouteScene(currentRoute.value);
@@ -2770,10 +3023,14 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
               :session-message="sessionMessage"
               :export-view-count="exportViewCount"
               :export-resolution="exportResolution"
+              :max-occlusion-ratio="maxOcclusionRatio"
+              :skip-occluded-frames="skipOccludedFrames"
               :exporting="exporting"
               :export-message="exportMessage"
               :placed-count="placed.length"
               :downloads="props.downloads"
+              :captures="captures"
+              :capture-busy="captureBusy"
               :batch-busy="batchBusy"
               :batch-message="batchMessage"
               :training-sets="trainingSets"
@@ -2782,9 +3039,12 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
               @new-session="startNewSession"
               @open-session="openSession"
               @snapshot="snapshot"
+              @download-snapshot="downloadSnapshot"
               @open-redraw="openRedrawStudio"
               @update:export-view-count="exportViewCount = $event"
               @update:export-resolution="exportResolution = $event"
+              @update:max-occlusion-ratio="maxOcclusionRatio = $event"
+              @update:skip-occluded-frames="skipOccludedFrames = $event"
               @run-export="runExport"
               @run-batch="runPhase3Batch"
             />
@@ -2949,10 +3209,14 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
                 :session-message="sessionMessage"
                 :export-view-count="exportViewCount"
                 :export-resolution="exportResolution"
+                :max-occlusion-ratio="maxOcclusionRatio"
+                :skip-occluded-frames="skipOccludedFrames"
                 :exporting="exporting"
                 :export-message="exportMessage"
                 :placed-count="placed.length"
                 :downloads="props.downloads"
+                :captures="captures"
+                :capture-busy="captureBusy"
                 :batch-busy="batchBusy"
                 :batch-message="batchMessage"
                 :training-sets="trainingSets"
@@ -2961,9 +3225,12 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
                 @new-session="startNewSession"
                 @open-session="openSession"
                 @snapshot="snapshot"
+                @download-snapshot="downloadSnapshot"
                 @open-redraw="openRedrawStudio"
                 @update:export-view-count="exportViewCount = $event"
                 @update:export-resolution="exportResolution = $event"
+                @update:max-occlusion-ratio="maxOcclusionRatio = $event"
+                @update:skip-occluded-frames="skipOccludedFrames = $event"
                 @run-export="runExport"
                 @run-batch="runPhase3Batch"
               />
