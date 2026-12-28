@@ -105,10 +105,45 @@ import ExperimentalRoutesMenu from "./editor/ExperimentalRoutesMenu.vue";
 import SceneSourcePanel from "./editor/SceneSourcePanel.vue";
 import EquipmentPanel from "./editor/EquipmentPanel.vue";
 import EquipmentTurntableModal from "./editor/EquipmentTurntableModal.vue";
+import TacticalMapModal from "./editor/TacticalMapModal.vue";
 import TransformPanel from "./editor/TransformPanel.vue";
 import LightingPanel from "./editor/LightingPanel.vue";
 import ExportPanel from "./editor/ExportPanel.vue";
+import ReconPanel from "./editor/ReconPanel.vue";
 import RedrawModal, { type RedrawCaptureBundle } from "./editor/RedrawModal.vue";
+import {
+  createReconMission,
+  listReconMissions,
+  syncReconTargets,
+  synthesizeReconMission,
+  uploadReconFrameBatch,
+} from "../api/recon";
+import {
+  buildTargetRegistryEntries,
+  DEFAULT_RECON_CONFIG,
+  normalizeReconConfig,
+  type ReconMissionConfig,
+  type ReconMissionReport,
+  type TargetRegistryEntry,
+} from "../recon/types";
+import {
+  createLiveReconSession,
+  executeReconMissionCapture,
+  type LiveReconSession,
+  type LiveReconTelemetry,
+  type LiveReconViewMode,
+  type ReconProgressUpdate,
+} from "../recon/reconSceneViz";
+import { drawMilitaryPodHud } from "../recon/podHudCanvas";
+import {
+  classifyTargetThreat,
+  type TacticalMapBuilding,
+  type TacticalMapFlightPoint,
+  type TacticalMapRoad,
+  type TacticalMapSnapshot,
+  type TacticalMapTarget,
+} from "../recon/tacticalMapGeo";
+import type { ReconCameraRigFrame } from "../recon/types";
 
 const props = withDefaults(
   defineProps<{
@@ -220,6 +255,24 @@ let fpsLastSample = performance.now();
 let lastSceneDrawCalls = 0;
 let lastSceneTriangles = 0;
 
+const targetRegistry = ref<TargetRegistryEntry[]>([]);
+const reconConfig = reactive<ReconMissionConfig>({ ...DEFAULT_RECON_CONFIG });
+const reconRunning = ref(false);
+const reconCancelRequested = ref(false);
+const reconProgress = ref<ReconProgressUpdate | null>(null);
+const reconError = ref("");
+const reconReport = ref<ReconMissionReport | null>(null);
+const reconMissions = ref<ReconMissionReport[]>([]);
+const reconDeployBusy = ref(false);
+const liveReconState = ref<LiveReconTelemetry | null>(null);
+const liveHudCanvas = ref<HTMLCanvasElement | null>(null);
+const lastTacticalSnapshot = shallowRef<TacticalMapSnapshot | null>(null);
+const tacticalMapModalOpen = ref(false);
+const tacticalOrthoCanvas = shallowRef<HTMLCanvasElement | null>(null);
+const tacticalOrthoExtentM = ref(160);
+let sceneMapRoads: TacticalMapRoad[] = [];
+let sceneMapBuildings: TacticalMapBuilding[] = [];
+let liveReconSession: LiveReconSession | null = null;
 
 const classifiedScenes = computed(() => classifySceneMeshes(sceneMeshes.value));
 const routeScenes = computed<SceneMeshInfo[]>(() => {
@@ -260,6 +313,7 @@ const availableTabs = computed<Array<{ key: InspectorTab; label: string }>>(() =
     tabs.push({ key: "orbit", label: "补充视角" });
   }
   tabs.push(
+    { key: "recon", label: "无人机侦察" },
     { key: "transform", label: "变换" },
     { key: "light", label: "光照" },
     { key: "export", label: "保存导出" },
@@ -423,7 +477,7 @@ function renderFrame(activeCam: THREE.PerspectiveCamera): void {
   if (!scene || !renderer) return;
   applyFog(activeCam);
   const moving = !!gizmo?.dragging || (detailDressingEnabled.value && ambientMotionEnabled.value)
-    || exporting.value;
+    || exporting.value || reconRunning.value;
   if (moving) invalidateLightingCache(!!gizmo?.dragging || exporting.value);
   const flatRoad = !!loadedMeta.value.modeledObjects || !!ground;
   wetReflection?.render(renderer, scene, activeCam,
@@ -501,6 +555,7 @@ const litMaterials = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>(
 const photoMaterials = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>();
 const pointerStart = new THREE.Vector2();
 let shadowRadius = 120;
+let sceneFogBasis = { radius: 45, cameraDistance: 30 };
 
 function applyFog(activeCam = camera): void {
   if (!scene) return;
@@ -877,6 +932,7 @@ function tuneSceneMaterialPBR(
 /** Load a GLB scene base (and optionally lazy-load 3DGS splats only when in the 3DGS route). */
 async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = currentRoute.value === "3dgs"): Promise<void> {
   if (!scene) return;
+  stopLiveRecon();
   const targetScene = scene;
   const myLoadSeq = ++sceneLoadSeq;
   sceneMeshLoading.value = true;
@@ -934,6 +990,8 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
     root.name = `scene_${mesh.code}`;
     scene.add(root);
     sceneBase = markRaw(root);
+    syncMapContextFromMeshRoot(root);
+    lastTacticalSnapshot.value = null;
     activeSceneCode.value = mesh.code;
     sceneTextureName.value = `scene:${mesh.code}`;
     loadedMeta.value = {
@@ -990,11 +1048,16 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
       const radius = sceneCamera.calibration?.radius;
       const distance = new THREE.Vector3().fromArray(sceneCamera.position).distanceTo(
         loadedMeta.value.modeledObjects ? new THREE.Vector3().fromArray(sceneCamera.target) : center);
+      const meshRadius = Math.max(15, scaled.getSize(new THREE.Vector3()).length() * 0.5);
+      sceneFogBasis = {
+        radius: Math.max(meshRadius, radius ?? 0),
+        cameraDistance: distance,
+      };
       orbit.minDistance = radius ? Math.min(5, radius / 5) : 5;
       const halfFov = THREE.MathUtils.degToRad(sceneCamera.fov / 2);
       orbit.maxDistance = radius
         ? Math.max(650, 8 * radius, 2 * distance, (2 * radius) / (Math.tan(halfFov) * Math.min(1, camera.aspect)))
-        : 650;
+        : Math.max(650, 2 * distance, 4 * meshRadius);
       camera.far = Math.max(2400, orbit.maxDistance * 2, orbit.maxDistance + size.length());
       applyFog();
     }
@@ -1062,6 +1125,11 @@ async function applyBuiltScene(result: BuildResult, message: string): Promise<vo
 }
 
 function resetFlatGround(): void {
+  stopLiveRecon(false);
+  sceneMapRoads = [];
+  sceneMapBuildings = [];
+  tacticalOrthoCanvas.value = null;
+  lastTacticalSnapshot.value = null;
   sandboxMode.value = "flat";
   proceduralStats.value = null;
   activeSceneCode.value = "";
@@ -1070,6 +1138,7 @@ function resetFlatGround(): void {
   lightingMode.value = "relight_all";
   sceneReady.value = true;
   sceneCamera = null;
+  sceneFogBasis = { radius: 45, cameraDistance: 30 };
   applyFog();
   if (gridHelper) gridHelper.visible = true;
   applyLighting();
@@ -1090,6 +1159,8 @@ function surfaceYAt(x: number, z: number): number | null {
 
 function applyProceduralScene(patch?: Partial<ProceduralSceneSpec>, keepView = false): void {
   if (!scene || proceduralBusy.value) return;
+  stopLiveRecon(false);
+  lastTacticalSnapshot.value = null;
   proceduralBusy.value = true;
   sandboxMode.value = "procedural";
   try {
@@ -1117,6 +1188,7 @@ function applyProceduralScene(patch?: Partial<ProceduralSceneSpec>, keepView = f
     const root = buildProceduralThreeScene(data, maxAniso);
     scene.add(root);
     sceneBase = markRaw(root);
+    syncMapContextFromProcedural(root);
     activeSceneCode.value = `PROC_${data.spec.preset.toUpperCase()}`;
     sceneTextureName.value = data.tag;
     proceduralStats.value = data.stats;
@@ -1131,6 +1203,12 @@ function applyProceduralScene(patch?: Partial<ProceduralSceneSpec>, keepView = f
     };
 
     if (orbit && camera) {
+      const dist = Math.hypot(
+        data.camera.position[0] - data.camera.target[0],
+        data.camera.position[1] - data.camera.target[1],
+        data.camera.position[2] - data.camera.target[2],
+      );
+      sceneFogBasis = { radius: data.spec.sizeM * 0.65, cameraDistance: dist };
       orbit.minDistance = 5;
       orbit.maxDistance = Math.max(650, data.spec.sizeM * 4);
       camera.far = Math.max(2400, orbit.maxDistance * 2);
@@ -1204,7 +1282,7 @@ function showOrbitCamera(pose: OrbitCamera): void {
   orbit.update();
 }
 
-function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus" | "street"): void {
+function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus" | "drone" | "street"): void {
   if (!camera || !orbit) return;
   stopCameraMotion();
   orbitCalibration = undefined;
@@ -1222,6 +1300,15 @@ function cameraView(view: "photo" | "back" | "left" | "right" | "top" | "focus" 
     target.copy(weatherField.street.target);
     camera.position.copy(weatherField.street.eye);
     camera.fov = 49;
+  } else if (view === "drone") {
+    if (placed.value.length > 0) {
+      const box = new THREE.Box3();
+      for (const item of placed.value) box.expandByObject(item.object3d);
+      if (!box.isEmpty()) box.getCenter(target);
+    }
+    const span = Math.max(36, Math.min(95, sceneFogBasis.radius * 0.92));
+    camera.position.copy(target).add(new THREE.Vector3(span * 0.65, span * 0.72, span * 0.65));
+    camera.fov = 45;
   } else if ((view === "left" || view === "right") && sceneCamera) {
     const offset = new THREE.Vector3().fromArray(sceneCamera.position).sub(target);
     if (Math.hypot(offset.x, offset.z) < 1) offset.set(0, .55, 1).setLength(Math.max(20, offset.length()));
@@ -1647,6 +1734,7 @@ async function placeAsset(
       object3d: markRaw(object3d),
     };
     placed.value = [...placed.value, item];
+    refreshTargetRegistry(true);
     if (!transform?.id) selectItem(item.id);
     fitShadowCamera();
     exportMessage.value = `已放置「${asset.label}」· 可拖动坐标轴调整位置`;
@@ -1685,13 +1773,196 @@ function placeSceneProp(
     object3d: markRaw(object3d),
   };
   placed.value = [...placed.value, item];
+  refreshTargetRegistry(false);
   if (!transform?.id) selectItem(item.id);
 }
+
+function syncMapContextFromProcedural(root: THREE.Object3D): void {
+  const ctx = root.userData?.tacticalMapContext as
+    | {
+        sizeM?: number;
+        roads?: TacticalMapRoad[];
+        buildings?: TacticalMapBuilding[];
+        orthoCanvas?: HTMLCanvasElement | null;
+      }
+    | undefined;
+  sceneMapRoads = Array.isArray(ctx?.roads) ? ctx.roads : [];
+  sceneMapBuildings = Array.isArray(ctx?.buildings) ? ctx.buildings : [];
+  tacticalOrthoExtentM.value = Number(ctx?.sizeM) || 160;
+  tacticalOrthoCanvas.value = ctx?.orthoCanvas ?? null;
+}
+
+function syncMapContextFromMeshRoot(root: THREE.Object3D): void {
+  sceneMapRoads = [];
+  tacticalOrthoCanvas.value = null;
+  const buildings: TacticalMapBuilding[] = [];
+  const box = new THREE.Box3();
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  root.updateMatrixWorld(true);
+  root.traverse((obj) => {
+    if (buildings.length >= 300) return;
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !/^house_/i.test(mesh.name || "")) return;
+    box.setFromObject(mesh);
+    if (box.isEmpty()) return;
+    box.getCenter(center);
+    box.getSize(size);
+    if (size.x < 0.8 || size.z < 0.8 || size.x > 60 || size.z > 60) return;
+    buildings.push({
+      x: Math.round(center.x * 100) / 100,
+      z: Math.round(center.z * 100) / 100,
+      hw: Math.round(size.x * 50) / 100,
+      hd: Math.round(size.z * 50) / 100,
+      rot: 0,
+    });
+  });
+  sceneMapBuildings = buildings;
+}
+
+function buildLiveTacticalSnapshot(
+  live: LiveReconTelemetry,
+  mode: "live" | "completed_live",
+): TacticalMapSnapshot {
+  const discMap = new Map(live.discoveries.map((d) => [d.target_id, d]));
+  const targets: TacticalMapTarget[] = targetRegistry.value.map((t) => {
+    const disc = discMap.get(t.id);
+    const threat = classifyTargetThreat(t.asset_code, t.category, t.label);
+    return {
+      id: t.id,
+      callsign: t.callsign,
+      asset_code: t.asset_code,
+      label: t.label,
+      category: t.category,
+      x: t.center_xyz[0],
+      z: t.center_xyz[2],
+      yaw_deg: t.yaw_deg,
+      geo: t.geo,
+      discovered: Boolean(disc),
+      locked: live.lockedCallsign === t.callsign,
+      first_detected_sec: disc?.first_detected_sec ?? null,
+      min_slant_range_m: disc?.min_slant_range_m ?? null,
+      max_confidence: disc?.max_confidence ?? null,
+      threatKind: threat.threatKind,
+      threatRadiusM: threat.threatRadiusM,
+    };
+  });
+  return {
+    title: mode === "live" ? "实时侦察态势图" : "演练态势复盘图",
+    sceneLabel: activeSceneLabel.value,
+    strategy: reconConfig.strategy,
+    mode,
+    timestampIso: new Date().toISOString(),
+    durationSec: live.timeSec,
+    totalDistanceM: live.totalDistanceM,
+    minClearanceM: live.minClearanceM,
+    roads: sceneMapRoads,
+    buildings: sceneMapBuildings,
+    plannedPath: live.plannedPath,
+    flownPath: live.flownPath,
+    uavPose: mode === "live" ? live.uavPose : null,
+    targets,
+  };
+}
+
+function buildReportTacticalSnapshot(
+  report: ReconMissionReport,
+  rigFrames?: ReconCameraRigFrame[],
+): TacticalMapSnapshot {
+  const discMap = new Map(report.discoveries.map((d) => [d.target_id, d]));
+  const targets: TacticalMapTarget[] = report.target_registry.map((t) => {
+    const disc = discMap.get(t.id);
+    const threat = classifyTargetThreat(t.asset_code, t.category, t.label);
+    return {
+      id: t.id,
+      callsign: t.callsign,
+      asset_code: t.asset_code,
+      label: t.label,
+      category: t.category,
+      x: t.center_xyz[0],
+      z: t.center_xyz[2],
+      yaw_deg: t.yaw_deg,
+      geo: t.geo,
+      discovered: Boolean(disc),
+      locked: false,
+      first_detected_sec: disc?.first_detected_sec ?? null,
+      min_slant_range_m: disc?.min_slant_range_m ?? null,
+      max_confidence: disc?.max_confidence ?? null,
+      threatKind: threat.threatKind,
+      threatRadiusM: threat.threatRadiusM,
+    };
+  });
+  const flownPath: TacticalMapFlightPoint[] = [];
+  if (Array.isArray(rigFrames) && rigFrames.length) {
+    const stride = Math.max(1, Math.floor(rigFrames.length / 180));
+    for (let i = 0; i < rigFrames.length; i += stride) {
+      const f = rigFrames[i];
+      flownPath.push({
+        x: f.eye_three[0],
+        z: f.eye_three[2],
+        y: f.eye_three[1],
+        locked: Boolean(f.locked_target_id),
+      });
+    }
+  }
+  return {
+    title: "侦察成片态势报告",
+    sceneLabel: report.scene_label || activeSceneLabel.value,
+    strategy: report.strategy,
+    mode: "report",
+    timestampIso: report.created_at,
+    durationSec: report.duration_sec,
+    totalDistanceM: report.total_distance_m,
+    minClearanceM: report.min_clearance_m,
+    roads: sceneMapRoads,
+    buildings: sceneMapBuildings,
+    plannedPath: [],
+    flownPath,
+    uavPose: null,
+    targets,
+  };
+}
+
+function loadReportTacticalSnapshot(report: ReconMissionReport): void {
+  lastTacticalSnapshot.value = buildReportTacticalSnapshot(report);
+  if (!report.rig_url) return;
+  void fetch(report.rig_url)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((payload) => {
+      if (reconReport.value?.mission_id === report.mission_id && Array.isArray(payload?.frames)) {
+        lastTacticalSnapshot.value = buildReportTacticalSnapshot(report, payload.frames as ReconCameraRigFrame[]);
+      }
+    })
+    .catch(() => {});
+}
+
+const activeTacticalSnapshot = computed<TacticalMapSnapshot | null>(() => {
+  if (liveReconState.value?.active) {
+    return buildLiveTacticalSnapshot(liveReconState.value, liveReconState.value.finished ? "completed_live" : "live");
+  }
+  return lastTacticalSnapshot.value;
+});
 
 function selectItem(id: string): void {
   selectedId.value = id;
   inspectorTab.value = "transform";
   syncGizmoVisibility();
+}
+
+function focusReconTarget(id: string): void {
+  selectedId.value = id;
+  reconConfig.focusTargetId = id;
+  if (!camera || !orbit) return;
+  const item = placed.value.find((entry) => entry.id === id);
+  if (!item) return;
+  const bounds = new THREE.Box3().setFromObject(item.object3d);
+  const target = bounds.getCenter(new THREE.Vector3());
+  stopCameraMotion();
+  orbit.target.copy(target);
+  camera.position.copy(target).add(new THREE.Vector3(14, 12, 18));
+  camera.lookAt(target);
+  updateViewportProjection();
+  orbit.update();
 }
 
 function toggleClickPlace(asset: Asset3D): void {
@@ -1786,6 +2057,7 @@ function syncInspector(): void {
     yaw: +THREE.MathUtils.radToDeg(obj.rotation.y).toFixed(1),
     scale: +obj.scale.x.toFixed(2),
   });
+  refreshTargetRegistry(false);
 }
 
 function updateTransformField(field: "x" | "y" | "z" | "yaw" | "scale", value: number): void {
@@ -1796,6 +2068,7 @@ function updateTransformField(field: "x" | "y" | "z" | "yaw" | "scale", value: n
   obj.rotation.y = THREE.MathUtils.degToRad(inspector.yaw);
   obj.scale.setScalar(Math.max(0.05, inspector.scale));
   fitShadowCamera();
+  refreshTargetRegistry(true);
 }
 
 function snapSelected(): void {
@@ -1807,6 +2080,7 @@ function snapSelected(): void {
   if (hit) obj.position.y = hit.point.y;
   invalidateLightingCache();
   syncInspector();
+  refreshTargetRegistry(true);
 }
 
 function removeSelected(): void {
@@ -1818,6 +2092,7 @@ function removeSelected(): void {
   placed.value = placed.value.filter((entry) => entry.id !== item.id);
   selectedId.value = "";
   fitShadowCamera();
+  refreshTargetRegistry(true);
 }
 
 function setTransformMode(mode: TransformMode): void {
@@ -2044,6 +2319,7 @@ async function runExport(): Promise<void> {
   const sceneRef = scene;
   const cam = camera;
   if (!rendererRef || !sceneRef || !cam || exporting.value) return;
+  stopLiveRecon();
   if (!placed.value.length) {
     exportMessage.value = "先放置至少一个装备再导出。";
     return;
@@ -2289,6 +2565,7 @@ function initThree(): void {
     if (!(event as { value: boolean }).value) {
       if (groundAlign.value && transformMode.value === "translate") snapSelected();
       fitShadowCamera();
+      refreshTargetRegistry(true);
     }
   });
   gizmo.addEventListener("objectChange", syncInspector);
@@ -2304,7 +2581,7 @@ function initThree(): void {
   scene.add(grid);
 
   resizeObserver = new ResizeObserver(() => {
-    if (!renderer || !camera || !canvasHost.value) return;
+    if (!renderer || !camera || !canvasHost.value || exporting.value || reconRunning.value) return;
     const nextWidth = canvasHost.value.clientWidth || 640;
     const nextHeight = canvasHost.value.clientHeight || 480;
     camera.aspect = nextWidth / nextHeight;
@@ -2326,17 +2603,77 @@ function initThree(): void {
     fpsFrames += 1;
     if (orbit) {
       orbit.autoRotate = autoOrbit.value;
-      if (!exporting.value) orbit.update(dt);
+      if (!exporting.value && !reconRunning.value) orbit.update(dt);
     }
-    if (!exporting.value && scene && camera) {
+    if (!exporting.value && !reconRunning.value && scene && camera) {
       weatherClock.value += elapsed;
-      photoProjectors?.update(camera.position);
-      stepSceneDetailDressing(dt);
-      renderFrame(camera);
+      if (liveReconSession && renderer) {
+        const cssW = canvasHost.value?.clientWidth || renderer.domElement.clientWidth || 640;
+        const cssH = canvasHost.value?.clientHeight || renderer.domElement.clientHeight || 480;
+        const pipW = Math.min(320, Math.max(192, Math.round(cssW * 0.28)));
+        const pipH = Math.round((pipW * 9) / 16);
+        const step = liveReconSession.step(dt, cssW, cssH, pipW, pipH);
+        liveReconState.value = step.telemetry;
+
+        photoProjectors?.update(step.activeCam.position);
+        stepSceneDetailDressing(dt);
+        renderFrame(step.activeCam);
+
+        const marginX = 14;
+        const marginBottom = 42;
+        const pipX = Math.max(0, cssW - pipW - marginX);
+        if (step.showPip && step.hudData) {
+          renderer.setRenderTarget(null);
+          liveReconSession.setHelperVisible(false);
+          const prevAutoClear = renderer.autoClear;
+          renderer.autoClear = false;
+          renderer.setScissorTest(true);
+          renderer.setViewport(pipX, marginBottom, pipW, pipH);
+          renderer.setScissor(pipX, marginBottom, pipW, pipH);
+          renderer.clearDepth();
+          renderer.render(scene, step.podCam);
+          renderer.setScissorTest(false);
+          renderer.setViewport(0, 0, cssW, cssH);
+          renderer.autoClear = prevAutoClear;
+          liveReconSession.setHelperVisible(true);
+        }
+
+        const hudEl = liveHudCanvas.value;
+        if (hudEl) {
+          if (hudEl.width !== cssW) hudEl.width = cssW;
+          if (hudEl.height !== cssH) hudEl.height = cssH;
+          const ctx = hudEl.getContext("2d");
+          if (ctx) {
+            ctx.clearRect(0, 0, cssW, cssH);
+            if (step.telemetry.viewMode === "fpv_pod" && step.hudData) {
+              drawMilitaryPodHud(ctx, cssW, cssH, step.hudData);
+            } else if (step.showPip && step.hudData) {
+              const topY = cssH - marginBottom - pipH;
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(pipX, topY, pipW, pipH);
+              ctx.clip();
+              ctx.translate(pipX, topY);
+              drawMilitaryPodHud(ctx, pipW, pipH, step.hudData);
+              ctx.restore();
+
+              ctx.save();
+              ctx.strokeStyle = step.telemetry.lockedCallsign ? "#c9ff57" : "#4deeea";
+              ctx.lineWidth = 1.5;
+              ctx.strokeRect(pipX + 0.75, topY + 0.75, pipW - 1.5, pipH - 1.5);
+              ctx.restore();
+            }
+          }
+        }
+      } else {
+        photoProjectors?.update(camera.position);
+        stepSceneDetailDressing(dt);
+        renderFrame(camera);
+      }
 
       if (renderer && now - fpsLastSample >= 500) {
         viewportTelemetry.fps = Math.round((fpsFrames * 1000) / (now - fpsLastSample));
-        const usingComposer = Boolean(composer) && usePostProcessing();
+        const usingComposer = Boolean(composer) && usePostProcessing() && liveReconState.value?.viewMode !== "pip_split";
         viewportTelemetry.drawCalls = usingComposer ? lastSceneDrawCalls : renderer.info.render.calls;
         viewportTelemetry.triangles = usingComposer ? lastSceneTriangles : renderer.info.render.triangles;
         fpsFrames = 0;
@@ -2348,9 +2685,15 @@ function initThree(): void {
 }
 
 function teardownThree(): void {
+  reconCancelRequested.value = true;
+  stopLiveRecon();
   thumbAbort?.abort();
   thumbAbort = null;
   turntableAsset.value = null;
+  if (reconSyncTimer) {
+    clearTimeout(reconSyncTimer);
+    reconSyncTimer = null;
+  }
   sceneLoadSeq += 1;
   splatLoadSeq += 1;
   clearSceneSplat();
@@ -2421,6 +2764,7 @@ function teardownThree(): void {
   groundMaterial = null;
   placed.value = [];
   selectedId.value = "";
+  targetRegistry.value = [];
   gizmo = null;
   orbit = null;
   sun = null;
@@ -2456,6 +2800,364 @@ function clearPlaced(): void {
   }
   placed.value = [];
   selectedId.value = "";
+  refreshTargetRegistry(true);
+}
+
+let reconSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function refreshTargetRegistry(syncBackend = true): void {
+  const raw = placed.value
+    .filter((item) => item.kind === "equipment")
+    .map((item) => {
+      item.object3d.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(item.object3d);
+      return {
+        id: item.id,
+        asset_code: item.code,
+        label: item.label,
+        category: item.category || "地面装备",
+        kind: item.kind,
+        world_min: [box.min.x, box.min.y, box.min.z] as [number, number, number],
+        world_max: [box.max.x, box.max.y, box.max.z] as [number, number, number],
+        yaw_deg: THREE.MathUtils.radToDeg(item.object3d.rotation.y),
+      };
+    });
+  targetRegistry.value = buildTargetRegistryEntries(raw);
+  if (reconConfig.focusTargetId && !targetRegistry.value.some((t) => t.id === reconConfig.focusTargetId)) {
+    reconConfig.focusTargetId = null;
+  }
+  if (!syncBackend) return;
+  if (reconSyncTimer) clearTimeout(reconSyncTimer);
+  reconSyncTimer = setTimeout(() => {
+    void syncReconTargets({
+      scene_code: activeSceneCode.value,
+      scene_label: activeSceneLabel.value,
+      target_registry: targetRegistry.value,
+    }).catch(() => {});
+  }, 180);
+}
+
+function patchReconConfig(patch: Partial<ReconMissionConfig>): void {
+  Object.assign(reconConfig, normalizeReconConfig({ ...reconConfig, ...patch }));
+}
+
+async function refreshReconMissions(): Promise<void> {
+  try {
+    reconMissions.value = await listReconMissions();
+    if (!reconReport.value && reconMissions.value.length) {
+      reconReport.value = reconMissions.value[0];
+      if (!lastTacticalSnapshot.value && !liveReconState.value?.active) {
+        loadReportTacticalSnapshot(reconMissions.value[0]);
+      }
+    } else if (reconReport.value) {
+      const updated = reconMissions.value.find((m) => m.mission_id === reconReport.value?.mission_id);
+      if (updated) {
+        reconReport.value = updated;
+      }
+    }
+  } catch {
+    reconMissions.value = [];
+  }
+}
+
+function selectReconMission(missionId: string): void {
+  const found = reconMissions.value.find((m) => m.mission_id === missionId);
+  if (!found) return;
+  reconReport.value = found;
+  loadReportTacticalSnapshot(found);
+}
+
+async function quickDeployReconTargets(): Promise<void> {
+  if (reconDeployBusy.value || !scene) return;
+  const pickAsset = (codes: string[]) =>
+    codes.map((c) => assets.value.find((a) => a.code === c)).find(Boolean) ??
+    assets.value.find((a) => a.has_model) ??
+    assets.value[0] ??
+    DEMO_ASSETS[0];
+  const fleet = [
+    pickAsset(["Tank_model1", "PROC_MBT_T99"]),
+    pickAsset(["PROC_IFV_8X8", "PROC_SAM_LAUNCHER", "Tank_model1"]),
+    pickAsset(["PROC_RADAR_TRUCK", "PROC_MIL_TRUCK", "PROC_RECON_JEEP"]),
+  ];
+  if (!fleet[0]) return;
+  reconDeployBusy.value = true;
+  reconError.value = "";
+  try {
+    const spawns = sceneBase?.userData?.spawn_points as
+      | Array<{ x: number; y: number; z: number; yaw: number }>
+      | undefined;
+
+    let candidates: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+    if (spawns && spawns.length >= 2) {
+      candidates = spawns.slice(0, 3);
+    } else {
+      const sampleGrid: Array<[number, number]> = [
+        [-14, 10],
+        [8, -6],
+        [20, 14],
+        [-22, -14],
+        [0, 18],
+        [14, -22],
+      ];
+      const measured = sampleGrid
+        .map(([x, z], i) => ({ x, z, y: surfaceYAt(x, z), yaw: (i * 0.9) % (Math.PI * 2) }))
+        .filter((p): p is { x: number; y: number; z: number; yaw: number } => p.y !== null);
+      if (measured.length >= 2) {
+        const minY = Math.min(...measured.map((m) => m.y));
+        const roadLevel = measured.filter((m) => m.y <= minY + 3.0);
+        candidates = (roadLevel.length >= 2 ? roadLevel : measured).slice(0, 3);
+      } else {
+        candidates = [
+          { x: -12, y: 0, z: 8, yaw: 0.4 },
+          { x: 10, y: 0, z: -8, yaw: 2.1 },
+          { x: 18, y: 0, z: 12, yaw: 1.2 },
+        ];
+      }
+    }
+
+    const existingEq = placed.value.filter((p) => p.kind === "equipment").length;
+    const toPlace = existingEq >= 3 ? candidates.slice(0, 1) : candidates.slice(0, Math.max(1, 3 - existingEq));
+    for (let i = 0; i < toPlace.length; i += 1) {
+      const pose = toPlace[i];
+      const unitAsset = fleet[(existingEq + i) % fleet.length];
+      await placeAsset(unitAsset, {
+        position: [pose.x, pose.y, pose.z],
+        rotation: [0, pose.yaw, 0],
+        scale: [1, 1, 1],
+      });
+    }
+    refreshTargetRegistry(true);
+    exportMessage.value = `已快速部署 ${toPlace.length} 辆多型装备目标，已更新目标底册`;
+  } catch (error) {
+    reconError.value = `快速部署失败：${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    reconDeployBusy.value = false;
+  }
+}
+
+function cancelReconMission(): void {
+  reconCancelRequested.value = true;
+}
+
+function stopLiveRecon(preserveMap = false): void {
+  if (preserveMap && liveReconState.value?.active) {
+    lastTacticalSnapshot.value = buildLiveTacticalSnapshot(liveReconState.value, "completed_live");
+  }
+  if (liveReconSession) {
+    liveReconSession.dispose();
+    liveReconSession = null;
+  }
+  liveReconState.value = null;
+  const hudEl = liveHudCanvas.value;
+  if (hudEl) {
+    hudEl.getContext("2d")?.clearRect(0, 0, hudEl.width, hudEl.height);
+  }
+  syncGizmoVisibility();
+}
+
+function startLiveRecon(): void {
+  if (!renderer || !scene || !camera || reconRunning.value || exporting.value) return;
+  refreshTargetRegistry(false);
+  if (!targetRegistry.value.length) {
+    reconError.value = "请先在场景中部署至少一个装备目标，或点击「部署多目标阵地」。";
+    return;
+  }
+  stopLiveRecon();
+  reconError.value = "";
+  if (gizmo) {
+    gizmo.detach();
+    gizmo.enabled = false;
+  }
+  if (gizmoHelper) gizmoHelper.visible = false;
+  cameraView("drone");
+
+  const groundSampler =
+    currentRoute.value === "sandbox" && sandboxMode.value === "procedural"
+      ? (x: number, z: number) => surfaceYAt(x, z) ?? 0
+      : undefined;
+
+  liveReconSession = createLiveReconSession({
+    renderer,
+    scene,
+    editorCamera: camera,
+    sceneBase,
+    ground,
+    skyDome,
+    gridHelper,
+    sceneSplat,
+    shadowCatcherMat,
+    targetRefs: placed.value
+      .filter((p) => p.kind === "equipment")
+      .map((p) => ({ id: p.id, object3d: p.object3d })),
+    propRefs: placed.value
+      .filter((p) => p.kind === "scene_prop")
+      .map((p) => ({ id: p.id, label: p.label, object3d: p.object3d })),
+    targets: targetRegistry.value,
+    config: reconConfig,
+    groundSampler,
+  });
+  liveReconState.value = liveReconSession.getTelemetry();
+}
+
+function toggleLiveReconPause(): void {
+  if (!liveReconSession || !liveReconState.value) return;
+  const next = !liveReconState.value.paused;
+  liveReconSession.setPaused(next);
+  liveReconState.value = liveReconSession.getTelemetry();
+}
+
+function setLiveReconSpeed(speed: 1 | 2 | 4): void {
+  if (!liveReconSession) return;
+  liveReconSession.setSpeed(speed);
+  liveReconState.value = liveReconSession.getTelemetry();
+}
+
+function setLiveReconView(mode: LiveReconViewMode): void {
+  if (!liveReconSession) return;
+  liveReconSession.setViewMode(mode);
+  liveReconState.value = liveReconSession.getTelemetry();
+}
+
+async function runReconMission(): Promise<void> {
+  const rendererRef = renderer;
+  const sceneRef = scene;
+  const cam = camera;
+  if (!rendererRef || !sceneRef || !cam || reconRunning.value || exporting.value) return;
+  stopLiveRecon();
+
+  refreshTargetRegistry(false);
+  if (!targetRegistry.value.length) {
+    reconError.value = "请先在场景中部署至少一个 .glb 装备目标，或点击「部署多目标阵地」。";
+    return;
+  }
+
+  reconRunning.value = true;
+  reconCancelRequested.value = false;
+  reconError.value = "";
+  const cfg = normalizeReconConfig(reconConfig);
+  const previousSize = rendererRef.getSize(new THREE.Vector2());
+  const previousRatio = rendererRef.getPixelRatio();
+  if (gizmoHelper) gizmoHelper.visible = false;
+
+  const groundSampler =
+    currentRoute.value === "sandbox" && sandboxMode.value === "procedural"
+      ? (x: number, z: number) => surfaceYAt(x, z) ?? 0
+      : undefined;
+
+  try {
+    const simResult = await executeReconMissionCapture({
+      renderer: rendererRef,
+      scene: sceneRef,
+      editorCamera: cam,
+      renderView: (activeCam) => {
+        photoProjectors?.update(activeCam.position);
+        const dtRecon = 1 / Math.max(1, cfg.fps);
+        weatherClock.value += dtRecon;
+        stepSceneDetailDressing(dtRecon);
+        renderFrame(activeCam);
+      },
+      resizeForRender: (w, h, ratio) => {
+        rendererRef.setPixelRatio(ratio);
+        rendererRef.setSize(w, h, false);
+        if (composer) {
+          composer.setPixelRatio(ratio);
+          composer.setSize(w, h);
+        }
+      },
+      restoreAfterRender: () => {
+        rendererRef.setPixelRatio(previousRatio);
+        rendererRef.setSize(previousSize.x, previousSize.y, false);
+        if (composer) {
+          composer.setPixelRatio(previousRatio);
+          composer.setSize(previousSize.x, previousSize.y);
+        }
+        updateViewportProjection();
+      },
+      sceneBase,
+      ground,
+      skyDome,
+      gridHelper,
+      sceneSplat,
+      shadowCatcherMat,
+      targetRefs: placed.value
+        .filter((p) => p.kind === "equipment")
+        .map((p) => ({ id: p.id, object3d: p.object3d })),
+      propRefs: placed.value
+        .filter((p) => p.kind === "scene_prop")
+        .map((p) => ({ id: p.id, label: p.label, object3d: p.object3d })),
+      targets: targetRegistry.value,
+      config: cfg,
+      groundSampler,
+      shouldCancel: () => reconCancelRequested.value,
+      onProgress: (info) => {
+        reconProgress.value = info;
+      },
+    });
+
+    if (reconCancelRequested.value) {
+      throw new Error("任务推演已取消");
+    }
+
+    const total = simResult.frames.length;
+    const { mission_id } = await createReconMission({
+      scene_code: activeSceneCode.value,
+      scene_label: activeSceneLabel.value,
+      width: simResult.width,
+      height: simResult.height,
+      fps: simResult.fps,
+      config: cfg,
+      target_registry: targetRegistry.value,
+    });
+
+    const batchSize = 12;
+    for (let start = 0; start < total; start += batchSize) {
+      if (reconCancelRequested.value) throw new Error("任务推演已取消");
+      const slice = simResult.frames.slice(start, start + batchSize).map((f) => ({
+        index: f.index,
+        fpv_raw_base64: f.fpvRawDataUrl,
+        fpv_hud_base64: f.fpvHudDataUrl,
+        tpv_base64: f.tpvDataUrl,
+      }));
+      reconProgress.value = {
+        phase: "uploading",
+        frame: Math.min(total, start + slice.length),
+        totalFrames: total,
+        stageLabel: "上传纯净底片、透明 HUD 与第三视角帧序列…",
+        discoveredCount: simResult.discoveries.length,
+        previewFpvDataUrl: reconProgress.value?.previewFpvDataUrl,
+        previewTpvDataUrl: reconProgress.value?.previewTpvDataUrl,
+      };
+      await uploadReconFrameBatch(mission_id, slice);
+    }
+
+    reconProgress.value = {
+      phase: "synthesizing",
+      frame: total,
+      totalFrames: total,
+      stageLabel: "FFmpeg 编码纯净底片、矢量 HUD 与画中画 MP4…",
+      discoveredCount: simResult.discoveries.length,
+      previewFpvDataUrl: reconProgress.value?.previewFpvDataUrl,
+      previewTpvDataUrl: reconProgress.value?.previewTpvDataUrl,
+    };
+
+    const completedReport = await synthesizeReconMission(mission_id, {
+      discoveries: simResult.discoveries,
+      min_clearance_m: simResult.minClearanceM,
+      total_distance_m: simResult.totalDistanceM,
+      used_fallback_pass: simResult.usedFallbackPass,
+      camera_rig: simResult.cameraRig,
+    });
+
+    reconReport.value = completedReport;
+    lastTacticalSnapshot.value = buildReportTacticalSnapshot(completedReport, simResult.cameraRig.frames);
+    await refreshReconMissions();
+    exportMessage.value = `侦察视频已生成（发现 ${completedReport.discovered_count}/${completedReport.total_targets} 个目标 · ${completedReport.duration_sec}s MP4）`;
+  } catch (error) {
+    reconError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    reconRunning.value = false;
+    syncGizmoVisibility();
+  }
 }
 
 async function applySessionState(state: SceneSessionState): Promise<void> {
@@ -2471,6 +3173,9 @@ async function applySessionState(state: SceneSessionState): Promise<void> {
     bloom_strength: 0,
     ...withWeatherDefaults(restoreWeather(state)),
   });
+  if (state.recon_config && typeof state.recon_config === "object") {
+    Object.assign(reconConfig, normalizeReconConfig(state.recon_config as Partial<ReconMissionConfig>));
+  }
   sceneTextureName.value = state.ground_texture || "";
   if (state.ground_texture?.startsWith("proc:")) {
     const decoded = decodeProceduralTag(state.ground_texture);
@@ -2519,6 +3224,7 @@ async function applySessionState(state: SceneSessionState): Promise<void> {
     await placeAsset(asset, transform);
   }
   fitShadowCamera();
+  refreshTargetRegistry(true);
 }
 
 async function refreshSessions(): Promise<void> {
@@ -2534,11 +3240,14 @@ async function saveCurrentSession(): Promise<void> {
   sessionBusy.value = true;
   sessionMessage.value = "保存中…";
   try {
+    refreshTargetRegistry(false);
     const payload = {
       title: sessionTitle.value || "未命名场景",
       lighting: { ...lighting },
       objects: captureObjects(),
       ground_texture: sceneTextureName.value || null,
+      target_registry: targetRegistry.value,
+      recon_config: { ...reconConfig },
     };
     const state = sessionId.value
       ? await saveSceneSession(sessionId.value, payload)
@@ -2685,6 +3394,7 @@ async function bootstrap(): Promise<void> {
     await refreshSessions();
     await refreshCaptures();
     await refreshTrainingSets();
+    await refreshReconMissions();
     await refreshSceneMeshes();
     await activateRouteScene(currentRoute.value);
   } catch (error) {
@@ -2874,9 +3584,46 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
           @drop="onAssetDrop"
         >
           <div ref="canvasHost" class="scene-canvas" />
+          <canvas v-show="liveReconState?.active" ref="liveHudCanvas" class="recon-live-hud" />
           <div class="stage-label">
             <span class="mono">{{ routeInfo.badge }}</span>
             <strong>{{ activeSceneLabel }}</strong>
+          </div>
+          <div v-if="liveReconState?.active" class="live-recon-pill">
+            <span class="mono live-tag">{{ liveReconState.paused ? "已暂停" : "实时演练" }}</span>
+            <span>{{ liveReconState.stageLabel }}</span>
+            <button type="button" @click="toggleLiveReconPause">{{ liveReconState.paused ? "继续" : "暂停" }}</button>
+            <button
+              v-for="spd in ([1, 2, 4] as const)"
+              :key="spd"
+              type="button"
+              :class="{ active: liveReconState.speed === spd }"
+              @click="setLiveReconSpeed(spd)"
+            >
+              {{ spd }}×
+            </button>
+            <button
+              type="button"
+              :class="{ active: liveReconState.viewMode === 'pip_split' }"
+              @click="setLiveReconView('pip_split')"
+            >
+              画中画
+            </button>
+            <button
+              type="button"
+              :class="{ active: liveReconState.viewMode === 'tpv_free' }"
+              @click="setLiveReconView('tpv_free')"
+            >
+              第三视角
+            </button>
+            <button
+              type="button"
+              :class="{ active: liveReconState.viewMode === 'fpv_pod' }"
+              @click="setLiveReconView('fpv_pod')"
+            >
+              第一视角
+            </button>
+            <button type="button" class="stop-btn" @click="stopLiveRecon(true)">停止</button>
           </div>
           <div class="viewport-toolbar" role="group" aria-label="场景视角">
             <button type="button" @click="cameraView('photo')">原图视角</button>
@@ -2885,6 +3632,7 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
             <button type="button" @click="cameraView('back')">背面视角</button>
             <button type="button" @click="cameraView('top')">俯视</button>
             <button v-if="streetAvailable" type="button" @click="cameraView('street')">街道视角</button>
+            <button type="button" @click="cameraView('drone')">侦察视角</button>
             <button type="button" :class="{ active: autoOrbit }" @click="autoOrbit = !autoOrbit">
               {{ autoOrbit ? "暂停环绕" : "自动环绕" }}
             </button>
@@ -2981,6 +3729,35 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
                 @result="applyBuiltScene($event, '补充视角已写入新版场景。')"
               />
             </section>
+
+            <ReconPanel
+              v-else-if="inspectorTab === 'recon'"
+              :targets="targetRegistry"
+              :selected-target-id="selectedId"
+              :config="reconConfig"
+              :running="reconRunning"
+              :progress="reconProgress"
+              :live-state="liveReconState"
+              :tactical-snapshot="activeTacticalSnapshot"
+              :tactical-ortho-canvas="tacticalOrthoCanvas"
+              :tactical-ortho-extent-m="tacticalOrthoExtentM"
+              :error-message="reconError"
+              :report="reconReport"
+              :missions="reconMissions"
+              :deploy-busy="reconDeployBusy"
+              @update-config="patchReconConfig"
+              @focus-target="focusReconTarget"
+              @quick-deploy="quickDeployReconTargets"
+              @start-live-recon="startLiveRecon"
+              @stop-live-recon="stopLiveRecon(true)"
+              @toggle-live-pause="toggleLiveReconPause"
+              @set-live-speed="setLiveReconSpeed"
+              @set-live-view="setLiveReconView"
+              @open-tactical-map="tacticalMapModalOpen = true"
+              @start-mission="runReconMission"
+              @cancel-mission="cancelReconMission"
+              @select-mission="selectReconMission"
+            />
 
             <TransformPanel
               v-else-if="inspectorTab === 'transform'"
@@ -3086,9 +3863,46 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
             @drop="onAssetDrop"
           >
             <div ref="canvasHost" class="scene-canvas" />
+            <canvas v-show="liveReconState?.active" ref="liveHudCanvas" class="recon-live-hud" />
             <div class="stage-label">
               <span class="mono">{{ routeInfo.badge }}</span>
               <strong>{{ activeSceneLabel }}</strong>
+            </div>
+            <div v-if="liveReconState?.active" class="live-recon-pill">
+              <span class="mono live-tag">{{ liveReconState.paused ? "已暂停" : "实时演练" }}</span>
+              <span>{{ liveReconState.stageLabel }}</span>
+              <button type="button" @click="toggleLiveReconPause">{{ liveReconState.paused ? "继续" : "暂停" }}</button>
+              <button
+                v-for="spd in ([1, 2, 4] as const)"
+                :key="spd"
+                type="button"
+                :class="{ active: liveReconState.speed === spd }"
+                @click="setLiveReconSpeed(spd)"
+              >
+                {{ spd }}×
+              </button>
+              <button
+                type="button"
+                :class="{ active: liveReconState.viewMode === 'pip_split' }"
+                @click="setLiveReconView('pip_split')"
+              >
+                画中画
+              </button>
+              <button
+                type="button"
+                :class="{ active: liveReconState.viewMode === 'tpv_free' }"
+                @click="setLiveReconView('tpv_free')"
+              >
+                第三视角
+              </button>
+              <button
+                type="button"
+                :class="{ active: liveReconState.viewMode === 'fpv_pod' }"
+                @click="setLiveReconView('fpv_pod')"
+              >
+                第一视角
+              </button>
+              <button type="button" class="stop-btn" @click="stopLiveRecon(true)">停止</button>
             </div>
             <div class="viewport-toolbar" role="group" aria-label="场景视角">
               <button type="button" @click="cameraView('photo')">原图视角</button>
@@ -3097,6 +3911,7 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
               <button type="button" @click="cameraView('back')">背面视角</button>
               <button type="button" @click="cameraView('top')">俯视</button>
               <button v-if="streetAvailable" type="button" @click="cameraView('street')">街道视角</button>
+              <button type="button" @click="cameraView('drone')">侦察视角</button>
               <button type="button" :class="{ active: autoOrbit }" @click="autoOrbit = !autoOrbit">
                 {{ autoOrbit ? "暂停环绕" : "自动环绕" }}
               </button>
@@ -3170,6 +3985,34 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
                   @inspect-asset="turntableAsset = $event"
                 />
               </template>
+              <ReconPanel
+                v-else-if="inspectorTab === 'recon'"
+                :targets="targetRegistry"
+                :selected-target-id="selectedId"
+                :config="reconConfig"
+                :running="reconRunning"
+                :progress="reconProgress"
+                :live-state="liveReconState"
+                :tactical-snapshot="activeTacticalSnapshot"
+                :tactical-ortho-canvas="tacticalOrthoCanvas"
+                :tactical-ortho-extent-m="tacticalOrthoExtentM"
+                :error-message="reconError"
+                :report="reconReport"
+                :missions="reconMissions"
+                :deploy-busy="reconDeployBusy"
+                @update-config="patchReconConfig"
+                @focus-target="focusReconTarget"
+                @quick-deploy="quickDeployReconTargets"
+                @start-live-recon="startLiveRecon"
+                @stop-live-recon="stopLiveRecon(true)"
+                @toggle-live-pause="toggleLiveReconPause"
+                @set-live-speed="setLiveReconSpeed"
+                @set-live-view="setLiveReconView"
+                @open-tactical-map="tacticalMapModalOpen = true"
+                @start-mission="runReconMission"
+                @cancel-mission="cancelReconMission"
+                @select-mission="selectReconMission"
+              />
               <TransformPanel
                 v-else-if="inspectorTab === 'transform'"
                 :placed="placedSummaries"
@@ -3260,6 +4103,17 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
     @update-livery="equipmentLivery = $event"
     @place-asset="(a) => { turntableAsset = null; toggleClickPlace(a); }"
     @export-glb="downloadProceduralEquipmentGlb"
+  />
+
+  <TacticalMapModal
+    :visible="tacticalMapModalOpen"
+    :snapshot="activeTacticalSnapshot"
+    :ortho-canvas="tacticalOrthoCanvas"
+    :ortho-extent-m="tacticalOrthoExtentM"
+    :selected-target-id="selectedId"
+    @close="tacticalMapModalOpen = false"
+    @select-target="selectedId = $event"
+    @focus-target="focusReconTarget"
   />
 </template>
 
@@ -3506,6 +4360,65 @@ async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
 .stage-label strong {
   font-size: 16px;
   font-weight: 550;
+}
+
+.recon-live-hud {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.live-recon-pill {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(77, 238, 234, 0.45);
+  background: rgba(14, 22, 24, 0.88);
+  color: #e6f4f1;
+  font-size: 11px;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.live-recon-pill .live-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(77, 238, 234, 0.2);
+  color: #4deeea;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.live-recon-pill button {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  padding: 3px 7px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #dce7e3;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.live-recon-pill button.active {
+  border-color: var(--signal);
+  background: var(--signal);
+  color: var(--signal-ink);
+  font-weight: 600;
+}
+
+.live-recon-pill button.stop-btn {
+  border-color: rgba(255, 118, 87, 0.55);
+  color: #ff947d;
 }
 
 .viewport-toolbar {

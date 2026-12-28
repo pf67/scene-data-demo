@@ -86,6 +86,8 @@ export type SceneSessionState = {
   lighting: SceneLightingState;
   ground_texture: string | null;
   objects: SceneObjectState[];
+  target_registry?: unknown[];
+  recon_config?: Record<string, unknown>;
   created_at?: string;
   updated_at?: string;
 };
@@ -204,6 +206,8 @@ export async function createSceneSession(payload: {
   lighting?: Partial<SceneLightingState>;
   objects?: SceneObjectState[];
   ground_texture?: string | null;
+  target_registry?: unknown[];
+  recon_config?: Record<string, unknown>;
 }): Promise<SceneSessionState> {
   const response = await postJson<ApiEnvelope<SceneSessionState>>(
     "/api/scene/sessions",
@@ -226,6 +230,8 @@ export async function saveSceneSession(
     lighting?: Partial<SceneLightingState>;
     objects?: SceneObjectState[];
     ground_texture?: string | null;
+    target_registry?: unknown[];
+    recon_config?: Record<string, unknown>;
   },
 ): Promise<SceneSessionState> {
   const response = await putJson<ApiEnvelope<SceneSessionState>>(

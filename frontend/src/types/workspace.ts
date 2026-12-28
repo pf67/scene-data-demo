@@ -2,7 +2,7 @@ import type { Asset3D, SceneMeshInfo } from "../api/scene3d";
 
 export type WorkspaceRoute = "blender" | "calibrated" | "3dgs" | "sandbox";
 export type CalibratedSubView = "2d" | "3d";
-export type InspectorTab = "scene" | "ground" | "orbit" | "transform" | "light" | "export";
+export type InspectorTab = "scene" | "ground" | "orbit" | "recon" | "transform" | "light" | "export";
 export type TransformMode = "translate" | "rotate" | "scale";
 export type LightingMode = "splat_hybrid" | "match_object" | "relight_all";
 

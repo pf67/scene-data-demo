@@ -104,6 +104,12 @@ npm start
 
 启动后访问 `http://127.0.0.1:8090` 即可进入工作台。可选接入视觉/生图服务端点（详见 [refinement 依赖与配置](docs/ORBIT_API.md) 和 [.env.example](.env.example)）。
 
+### 沙盘与无人机仿真
+
+打开 [程序化沙盘](http://127.0.0.1:8090/?route=sandbox)，选择乡村院落、密集城镇或山地公路，生成场景并放置装备。沙盘可直接生成几何模型，无需预先下载 GLB。在「无人机侦察」面板可运行实时模拟、查看二维态势图，或生成多视角视频并下载任务报告。航迹、观测和经纬度均为仿真数据。
+
+实时预览在浏览器中运行。导出 MP4 需要支持 H.264 编码的 FFmpeg，验证视频还需要 FFprobe。将两个程序加入系统 PATH，或用 `FFMPEG_BIN`、`FFPROBE_BIN` 指向各自的可执行文件。服务器启动时可从 `.env` 读取配置，直接运行测试时请在终端设置环境变量。
+
 ### Docker 容器化部署
 
 ```sh
@@ -115,6 +121,17 @@ docker compose up --build -d
 ---
 
 ## 自动化验证测试
+
+建议使用 Node.js 24，先按上面的步骤构建前端并准备 FFmpeg 和 FFprobe。新克隆的仓库可以直接运行以下四组测试。
+
+```sh
+node --test tests/recon.test.mjs tests/procedural.test.mjs tests/occlusion.test.mjs tests/sceneDetailDressing.test.mjs
+```
+
+完整回归还依赖本地构建产物，这些大文件不随 Git 分发。
+
+- Node.js 服务与建景测试需要 `assets/scene_meshes/` 下的 `VILLAGE_BLENDER.glb`、`VILLAGE_COMPLETE.glb`、`VILLAGE_CALIBRATED.glb` 和 `assets/equipment_3d/Tank_model1.glb`。
+- Python 模型验收还会读取 `UK_VILLAGE_BLENDER.glb`、`UK_VILLAGE_HD.glb`、`artifacts/blender_village/` 下的场景规格与环绕结果，以及 `artifacts/generalization_test/uk_houses/` 下的场景规格、多视角报告和质检数据。
 
 仓库内置完整的 Python 单元测试与 Node.js 服务/流程端到端测试：
 
