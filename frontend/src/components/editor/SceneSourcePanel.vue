@@ -1,6 +1,12 @@
 <script setup lang="ts">
-import { Plus } from "../icons";
+import { Download, Plus, Sparkles } from "../icons";
 import type { SceneMeshInfo } from "../../api/scene3d";
+import {
+  PROCEDURAL_PRESET_LIST,
+  type ProceduralPresetId,
+  type ProceduralSceneSpec,
+} from "../../procedural/terrainField";
+import type { ProceduralSceneStats } from "../../procedural/sceneGenerator";
 import {
   SCENE_PROPS,
   type LightingMode,
@@ -9,7 +15,7 @@ import {
   type WorkspaceRoute,
 } from "../../types/workspace";
 
-defineProps<{
+const props = defineProps<{
   route: WorkspaceRoute;
   activeMesh?: SceneMeshInfo;
   routeScenes: SceneMeshInfo[];
@@ -21,6 +27,11 @@ defineProps<{
   lightingMode: LightingMode;
   sceneTextureName: string;
   activeSceneCode: string;
+  sandboxMode: "procedural" | "flat";
+  proceduralSpec: ProceduralSceneSpec;
+  proceduralStats: ProceduralSceneStats | null;
+  proceduralBusy: boolean;
+  glbExportBusy: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -30,6 +41,8 @@ const emit = defineEmits<{
   resetFlatGround: [];
   uploadGroundTexture: [file: File];
   placeProp: [prop: ScenePropDef];
+  generateProcedural: [patch?: Partial<ProceduralSceneSpec>];
+  exportProceduralGlb: [];
 }>();
 
 function onFileChange(event: Event): void {
@@ -37,6 +50,33 @@ function onFileChange(event: Event): void {
   const file = input.files?.[0];
   if (file) emit("uploadGroundTexture", file);
   input.value = "";
+}
+
+function selectPreset(preset: ProceduralPresetId): void {
+  emit("generateProcedural", { preset });
+}
+
+function randomizeSeed(): void {
+  const nextSeed = 1000 + Math.floor(Math.random() * 8999);
+  emit("generateProcedural", { seed: nextSeed });
+}
+
+function updateSeedInput(event: Event): void {
+  const val = Number((event.target as HTMLInputElement).value);
+  if (Number.isFinite(val) && val > 0) {
+    emit("generateProcedural", { seed: Math.trunc(val) });
+  }
+}
+
+function updateRange(key: "density" | "relief" | "roadWidthM" | "vegetation", event: Event): void {
+  const val = (event.target as HTMLInputElement).valueAsNumber;
+  if (Number.isFinite(val)) {
+    emit("generateProcedural", { [key]: val });
+  }
+}
+
+function updateSizeM(sizeM: number): void {
+  emit("generateProcedural", { sizeM });
 }
 </script>
 
@@ -167,27 +207,181 @@ function onFileChange(event: Event): void {
     </template>
 
     <template v-else>
-      <h3 class="mono">实验路线 · 平地自由沙盘</h3>
-      <p class="hint tight">
-        基于空白网格地面或自定义俯视贴图，配合基础几何物件快速搭建试验沙盘。
-      </p>
-      <div class="sandbox-controls">
+      <h3 class="mono">实验路线 · 程序化三维沙盘</h3>
+      <div class="mode-row" role="group" aria-label="沙盘建景方式">
         <button
           type="button"
-          class="prop-button"
-          :class="{ active: !activeSceneCode && !sceneTextureName }"
+          :class="{ active: props.sandboxMode === 'procedural' }"
+          @click="emit('generateProcedural')"
+        >
+          程序化三维建景
+        </button>
+        <button
+          type="button"
+          :class="{ active: props.sandboxMode === 'flat' }"
           @click="emit('resetFlatGround')"
         >
-          重置空白平地
+          空白/贴图平地
         </button>
-        <label class="file-button">
-          <Plus :size="14" />
-          <span>上传地面背景贴图</span>
-          <input type="file" accept="image/*" hidden @change="onFileChange" />
-        </label>
       </div>
-      <p v-if="sceneTextureName" class="hint mono">当前地面：{{ sceneTextureName }}</p>
-      <div class="sub-label mono">场景基础物件（可与装备混排）</div>
+
+      <template v-if="props.sandboxMode === 'procedural'">
+        <p class="hint tight">
+          基于解析高度场、路网距离场与显式构件语法（改编自 majo-no-tabitabi），一键生成带屋瓦、院墙、树丛与地形起伏的可重光照场景。
+        </p>
+
+        <div class="prop-row" role="group" aria-label="程序化场景预设">
+          <button
+            v-for="item in PROCEDURAL_PRESET_LIST"
+            :key="item.id"
+            type="button"
+            class="prop-button"
+            :class="{ active: props.proceduralSpec.preset === item.id }"
+            :disabled="props.proceduralBusy"
+            @click="selectPreset(item.id)"
+          >
+            {{ item.badge }}
+          </button>
+        </div>
+
+        <div v-if="props.proceduralStats" class="tag-row">
+          <span class="tag">{{ props.proceduralStats.buildingCount }} 栋建筑</span>
+          <span class="tag">{{ props.proceduralStats.treeCount }} 棵树</span>
+          <span class="tag">{{ (props.proceduralStats.triangleCount / 1000).toFixed(1) }}k 面</span>
+          <span class="tag">{{ props.proceduralStats.drawCalls }} draws</span>
+        </div>
+
+        <div class="proc-grid">
+          <label class="seed-row">
+            <span>随机种子</span>
+            <input
+              :value="props.proceduralSpec.seed"
+              type="number"
+              min="1"
+              max="999999"
+              class="seed-input mono"
+              @change="updateSeedInput"
+            />
+            <button type="button" class="prop-button" :disabled="props.proceduralBusy" @click="randomizeSeed">
+              随机换一批
+            </button>
+          </label>
+
+          <div class="size-row">
+            <span>场景尺度</span>
+            <div class="size-pills" role="group" aria-label="场景尺度">
+              <button
+                v-for="sz in [120, 160, 220]"
+                :key="sz"
+                type="button"
+                class="prop-button"
+                :class="{ active: props.proceduralSpec.sizeM === sz }"
+                :disabled="props.proceduralBusy"
+                @click="updateSizeM(sz)"
+              >
+                {{ sz }}m
+              </button>
+            </div>
+          </div>
+
+          <label class="proc-slider">
+            <span>建筑密度</span>
+            <input
+              :value="props.proceduralSpec.density"
+              type="range"
+              min="0.2"
+              max="1"
+              step="0.05"
+              @change="updateRange('density', $event)"
+            />
+            <em class="mono">{{ Math.round(props.proceduralSpec.density * 100) }}%</em>
+          </label>
+
+          <label class="proc-slider">
+            <span>地形起伏</span>
+            <input
+              :value="props.proceduralSpec.relief"
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              @change="updateRange('relief', $event)"
+            />
+            <em class="mono">{{ Math.round(props.proceduralSpec.relief * 100) }}%</em>
+          </label>
+
+          <label class="proc-slider">
+            <span>主路宽度</span>
+            <input
+              :value="props.proceduralSpec.roadWidthM"
+              type="range"
+              min="5"
+              max="11"
+              step="0.5"
+              @change="updateRange('roadWidthM', $event)"
+            />
+            <em class="mono">{{ props.proceduralSpec.roadWidthM.toFixed(1) }}m</em>
+          </label>
+
+          <label class="proc-slider">
+            <span>植被覆盖</span>
+            <input
+              :value="props.proceduralSpec.vegetation"
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              @change="updateRange('vegetation', $event)"
+            />
+            <em class="mono">{{ Math.round(props.proceduralSpec.vegetation * 100) }}%</em>
+          </label>
+        </div>
+
+        <div class="sandbox-controls">
+          <button
+            type="button"
+            class="prop-button primary-gen"
+            :disabled="props.proceduralBusy"
+            @click="emit('generateProcedural')"
+          >
+            <Sparkles :size="13" />
+            <span>{{ props.proceduralBusy ? "生成中…" : "重新生成场景" }}</span>
+          </button>
+          <button
+            type="button"
+            class="prop-button"
+            :disabled="props.proceduralBusy || props.glbExportBusy"
+            @click="emit('exportProceduralGlb')"
+          >
+            <Download :size="13" />
+            <span>{{ props.glbExportBusy ? "导出中…" : "导出 .GLB" }}</span>
+          </button>
+        </div>
+      </template>
+
+      <template v-else>
+        <p class="hint tight">
+          基于空白网格地面或自定义俯视贴图，配合下方几何物件快速搭建试验沙盘。
+        </p>
+        <div class="sandbox-controls">
+          <button
+            type="button"
+            class="prop-button"
+            :class="{ active: !activeSceneCode && !sceneTextureName }"
+            @click="emit('resetFlatGround')"
+          >
+            重置空白平地
+          </button>
+          <label class="file-button">
+            <Plus :size="14" />
+            <span>上传地面背景贴图</span>
+            <input type="file" accept="image/*" hidden @change="onFileChange" />
+          </label>
+        </div>
+        <p v-if="sceneTextureName" class="hint mono">当前地面：{{ sceneTextureName }}</p>
+      </template>
+
+      <div class="sub-label mono">程序化场景构件 / 遮挡道具（可与装备混排）</div>
       <div class="prop-row" role="group" aria-label="沙盘基础物件">
         <button
           v-for="prop in SCENE_PROPS"
@@ -401,5 +595,77 @@ function onFileChange(event: Event): void {
 .mode-row button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.proc-grid {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.seed-row,
+.size-row,
+.proc-slider {
+  display: grid;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.seed-row {
+  grid-template-columns: 56px minmax(0, 1fr) auto;
+}
+
+.size-row {
+  grid-template-columns: 56px minmax(0, 1fr);
+}
+
+.size-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.seed-input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.proc-slider {
+  grid-template-columns: 56px minmax(0, 1fr) 40px;
+}
+
+.proc-slider input {
+  width: 100%;
+  accent-color: var(--signal);
+}
+
+.proc-slider em {
+  font-style: normal;
+  font-size: 11px;
+  text-align: right;
+  color: var(--text-muted);
+}
+
+.prop-button.primary-gen,
+.sandbox-controls .prop-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.prop-button.primary-gen {
+  border-color: rgba(201, 255, 87, 0.5);
+  color: var(--signal);
 }
 </style>

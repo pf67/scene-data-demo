@@ -8,6 +8,6 @@
     "start": "node --env-file-if-exists=.env server.mjs",
     "build": "npm --prefix frontend run build",
     "typecheck": "npm --prefix frontend run typecheck",
-    "test": "node --test tests/server.test.mjs tests/builder.test.mjs tests/sceneDetailDressing.test.mjs tests/photoProjectors.test.mjs tests/weather.test.mjs"
+    "test": "node --test tests/server.test.mjs tests/builder.test.mjs tests/procedural.test.mjs tests/sceneDetailDressing.test.mjs tests/photoProjectors.test.mjs tests/weather.test.mjs"
   }
 }

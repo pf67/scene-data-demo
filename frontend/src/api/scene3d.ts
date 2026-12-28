@@ -12,6 +12,7 @@ export type Asset3D = {
   yaw_offset: number;
   default_scale: number;
   thumbnail: string | null;
+  is_procedural?: boolean;
 };
 
 export type SceneObjectBBox = {

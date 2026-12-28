@@ -21,9 +21,14 @@ export type ScenePropDef = {
 };
 
 export const SCENE_PROPS: readonly ScenePropDef[] = [
-  { code: "PROP_BLOCK", label: "建筑体块", size: [8, 6, 8] },
-  { code: "PROP_WALL", label: "围墙", size: [10, 2.5, 0.6] },
-  { code: "PROP_CRATE", label: "箱体", size: [2, 2, 2] },
+  { code: "PROP_BLOCK", label: "建筑体块", size: [7.2, 6.8, 6.4] },
+  { code: "PROP_WALL", label: "砖石围墙", size: [9.6, 2.7, 0.8] },
+  { code: "PROP_CRATE", label: "木质补给箱", size: [1.8, 1.5, 1.8] },
+  { code: "PROP_WATCHTOWER", label: "石砌碉楼", size: [4.6, 8.8, 4.6] },
+  { code: "PROP_BARRICADE", label: "公路路障", size: [4.4, 1.2, 0.8] },
+  { code: "PROP_FUEL_DEPOT", label: "油桶堆栈", size: [2.2, 1.1, 1.7] },
+  { code: "PROP_ROCK_OUTCROP", label: "岩石簇", size: [3.6, 2.2, 2.8] },
+  { code: "PROP_TREE_CLUSTER", label: "乔木树丛", size: [6.0, 6.8, 5.2] },
 ] as const;
 
 export const DEMO_ASSETS: Asset3D[] = [
@@ -100,10 +105,10 @@ export const ROUTE_META: Record<
     isExperimental: true,
   },
   sandbox: {
-    title: "平地自由沙盘",
-    shortLabel: "平地自由沙盘",
-    badge: "实验 · 平地沙盘",
-    description: "空白贴图平地 + 基础体块 / 围墙 / 箱体自由拼装",
+    title: "程序化建景沙盘",
+    shortLabel: "程序化三维沙盘",
+    badge: "实验 · 程序化建景",
+    description: "参数化地形路网、屋瓦建筑群与遮挡道具实时生成，兼容平地贴图与 .GLB 导出",
     isExperimental: true,
   },
 };

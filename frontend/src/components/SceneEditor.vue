@@ -40,6 +40,10 @@ import {
   type SceneSessionState,
   type SceneSessionSummary,
 } from "../api/scene3d";
+import {
+  bakeEquipmentThumbnails,
+  equipmentThumbnailCacheKey,
+} from "../utils/equipmentThumbnails";
 import { LIGHTING_PRESETS, fogRange, lightingFromLink, resolveAtmosphere, withWeatherDefaults } from "../utils/atmosphere";
 import { createWeatherNoise, createWeatherSky } from "../utils/weatherSky";
 import { createWeatherParticleSystem } from "../utils/weatherEffects";
@@ -53,6 +57,26 @@ import {
   type SceneDetailDressingController,
 } from "../utils/sceneDetailDressing";
 import type { BuildResult, OrbitCamera } from "../api/builder";
+import {
+  DEFAULT_PROCEDURAL_SPEC,
+  PROCEDURAL_PRESET_LIST,
+  decodeProceduralTag,
+  normalizeProceduralSpec,
+  type ProceduralSceneSpec,
+} from "../procedural/terrainField";
+import { generateProceduralScene, type ProceduralSceneStats } from "../procedural/sceneGenerator";
+import {
+  getProceduralEquipmentAssetList,
+  isProceduralEquipmentCode,
+  type EquipmentLiveryId,
+} from "../procedural/equipmentModels";
+import {
+  buildProceduralEquipmentGroup,
+  buildProceduralPropGroup,
+  buildProceduralThreeScene,
+  exportProceduralEquipmentGlb,
+  exportProceduralSceneGlb,
+} from "../procedural/proceduralSceneThree";
 import {
   classifySceneMeshes,
   DEMO_ASSETS,
@@ -71,6 +95,7 @@ import OrbitPanel from "./OrbitPanel.vue";
 import ExperimentalRoutesMenu from "./editor/ExperimentalRoutesMenu.vue";
 import SceneSourcePanel from "./editor/SceneSourcePanel.vue";
 import EquipmentPanel from "./editor/EquipmentPanel.vue";
+import EquipmentTurntableModal from "./editor/EquipmentTurntableModal.vue";
 import TransformPanel from "./editor/TransformPanel.vue";
 import LightingPanel from "./editor/LightingPanel.vue";
 import ExportPanel from "./editor/ExportPanel.vue";
@@ -101,6 +126,7 @@ type PlacedItem = {
   id: string;
   code: string;
   label: string;
+  category: string;
   kind: "equipment" | "scene_prop";
   object3d: THREE.Object3D;
 };
@@ -164,6 +190,23 @@ const inspectorTab = ref<InspectorTab>("scene");
 const inspector = reactive({ x: 0, y: 0, z: 0, yaw: 0, scale: 1 });
 const redrawModalOpen = ref(false);
 const redrawCapture = ref<RedrawCaptureBundle | null>(null);
+const sandboxMode = ref<"procedural" | "flat">("procedural");
+const proceduralSpec = reactive<ProceduralSceneSpec>({ ...DEFAULT_PROCEDURAL_SPEC });
+const proceduralStats = ref<ProceduralSceneStats | null>(null);
+const proceduralBusy = ref(false);
+const glbExportBusy = ref(false);
+const equipmentLivery = ref<EquipmentLiveryId>("olive_drab");
+const exportingEquipmentGlbCode = ref("");
+const equipmentThumbnails = reactive<Record<string, string>>({});
+const equipmentThumbCache = new Map<string, string>();
+const turntableAsset = ref<Asset3D | null>(null);
+const viewportTelemetry = reactive({ fps: 0, drawCalls: 0, triangles: 0 });
+let thumbAbort: AbortController | null = null;
+let fpsFrames = 0;
+let fpsLastSample = performance.now();
+let lastSceneDrawCalls = 0;
+let lastSceneTriangles = 0;
+
 
 const classifiedScenes = computed(() => classifySceneMeshes(sceneMeshes.value));
 const routeScenes = computed<SceneMeshInfo[]>(() => {
@@ -177,17 +220,26 @@ const routeCounts = computed(() => ({
   splat: classifiedScenes.value.splat.length,
 }));
 const activeMesh = computed(() => sceneMeshes.value.find((m) => m.code === activeSceneCode.value));
+const proceduralPresetLabel = computed(
+  () => PROCEDURAL_PRESET_LIST.find((item) => item.id === proceduralSpec.preset)?.label || "程序化三维沙盘",
+);
 const activeSceneLabel = computed(
   () =>
     activeMesh.value?.label ||
-    (currentRoute.value === "sandbox" ? "平地自由沙盘" : ROUTE_META[currentRoute.value].shortLabel),
+    (currentRoute.value === "sandbox"
+      ? sandboxMode.value === "procedural"
+        ? `${proceduralPresetLabel.value} · #${proceduralSpec.seed}`
+        : "平地自由沙盘"
+      : ROUTE_META[currentRoute.value].shortLabel),
 );
 const availableTabs = computed<Array<{ key: InspectorTab; label: string }>>(() => {
   const firstLabel =
     currentRoute.value === "3dgs"
       ? "3DGS 与装备"
       : currentRoute.value === "sandbox"
-        ? "沙盘与装备"
+        ? sandboxMode.value === "procedural"
+          ? "程序化建景"
+          : "沙盘与装备"
         : "场景与装备";
   const tabs: Array<{ key: InspectorTab; label: string }> = [{ key: "scene", label: firstLabel }];
   if (currentRoute.value === "calibrated" && activeMesh.value?.plan_url) {
@@ -646,6 +698,31 @@ watch(lightingMode, applyLighting);
 watch(detailDressingEnabled, applyLighting);
 watch(ambientMotionEnabled, () => stepSceneDetailDressing(0));
 watch([inspectorTab, selectedId], syncGizmoVisibility);
+watch(equipmentLivery, (livery) => {
+  for (const a of assets.value) {
+    const cached = equipmentThumbCache.get(equipmentThumbnailCacheKey(a, livery));
+    if (cached) equipmentThumbnails[a.code] = cached;
+  }
+  void refreshEquipmentThumbnails();
+});
+
+function refreshEquipmentThumbnails(): void {
+  if (!assets.value.length) return;
+  thumbAbort?.abort();
+  thumbAbort = new AbortController();
+  const cacheObj = Object.fromEntries(equipmentThumbCache.entries());
+  void bakeEquipmentThumbnails({
+    assets: assets.value,
+    livery: equipmentLivery.value,
+    cache: cacheObj,
+    loadAsset: loadAssetObject,
+    onThumb: (code, cacheKey, dataUrl) => {
+      equipmentThumbCache.set(cacheKey, dataUrl);
+      equipmentThumbnails[code] = dataUrl;
+    },
+    signal: thumbAbort.signal,
+  });
+}
 
 function disposeObject(root: THREE.Object3D): void {
   root.traverse((child) => {
@@ -816,6 +893,7 @@ async function loadSceneMesh(mesh: SceneMeshInfo, keepView = false, loadSplat = 
       disposeObject(sceneBase);
       sceneBase = null;
     }
+    proceduralStats.value = null;
     root.traverse((child) => {
       const m = child as THREE.Mesh;
       if (m.isMesh) {
@@ -971,6 +1049,8 @@ async function applyBuiltScene(result: BuildResult, message: string): Promise<vo
 }
 
 function resetFlatGround(): void {
+  sandboxMode.value = "flat";
+  proceduralStats.value = null;
   activeSceneCode.value = "";
   sceneTextureName.value = "";
   buildGround();
@@ -993,6 +1073,96 @@ function surfaceYAt(x: number, z: number): number | null {
     if (!n || n.y > 0.35) return hit.point.y;
   }
   return null;
+}
+
+function applyProceduralScene(patch?: Partial<ProceduralSceneSpec>, keepView = false): void {
+  if (!scene || proceduralBusy.value) return;
+  proceduralBusy.value = true;
+  sandboxMode.value = "procedural";
+  try {
+    const nextSpec = normalizeProceduralSpec({ ...proceduralSpec, ...patch });
+    Object.assign(proceduralSpec, nextSpec);
+    sceneLoadSeq += 1;
+    splatLoadSeq += 1;
+    clearSceneSplat();
+    photoProjectors?.dispose();
+    photoProjectors = null;
+    if (ground) {
+      scene.remove(ground);
+      disposeObject(ground);
+      ground = null;
+      groundMaterial = null;
+    }
+    if (sceneBase) {
+      scene.remove(sceneBase);
+      disposeObject(sceneBase);
+      sceneBase = null;
+    }
+
+    const data = generateProceduralScene(nextSpec);
+    const maxAniso = Math.min(16, renderer?.capabilities.getMaxAnisotropy() || 1);
+    const root = buildProceduralThreeScene(data, maxAniso);
+    scene.add(root);
+    sceneBase = markRaw(root);
+    activeSceneCode.value = `PROC_${data.spec.preset.toUpperCase()}`;
+    sceneTextureName.value = data.tag;
+    proceduralStats.value = data.stats;
+    loadedMeta.value = {
+      buildingCount: data.stats.buildingCount,
+      completionNote: data.completionNote,
+    };
+    sceneCamera = {
+      position: [...data.camera.position],
+      target: [...data.camera.target],
+      fov: data.camera.fov,
+    };
+
+    if (orbit && camera) {
+      orbit.minDistance = 5;
+      orbit.maxDistance = Math.max(650, data.spec.sizeM * 4);
+      camera.far = Math.max(2400, orbit.maxDistance * 2);
+      applyFog();
+    }
+    if (gridHelper) gridHelper.visible = false;
+    lightingMode.value = "relight_all";
+    sceneReady.value = true;
+    rebuildSceneDetailDressing();
+    applyLighting();
+    if (!keepView) cameraView("photo");
+
+    if (groundAlign.value && placed.value.length > 0) {
+      for (const item of placed.value) {
+        const y = surfaceYAt(item.object3d.position.x, item.object3d.position.z);
+        if (y !== null) item.object3d.position.y = y;
+      }
+      syncInspector();
+    }
+
+    fitShadowCamera();
+    exportMessage.value = `已生成${data.label}（${data.stats.buildingCount} 栋建筑 · ${data.stats.drawCalls} 次绘制）`;
+  } finally {
+    proceduralBusy.value = false;
+  }
+}
+
+async function downloadProceduralGlb(): Promise<void> {
+  if (!sceneBase || glbExportBusy.value) return;
+  glbExportBusy.value = true;
+  exportMessage.value = "正在打包导出程序化场景 .GLB…";
+  try {
+    const blob = await exportProceduralSceneGlb(sceneBase);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${proceduralSpec.preset}_seed${proceduralSpec.seed}.glb`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    exportMessage.value = `已导出 ${link.download}（${(blob.size / (1024 * 1024)).toFixed(2)} MB）`;
+  } catch (error) {
+    exportMessage.value = `GLB 导出失败：${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    glbExportBusy.value = false;
+  }
 }
 
 function stopCameraMotion(): void {
@@ -1292,16 +1462,25 @@ function createPlaceholderMesh(asset: Asset3D, color = 0xb8a0ff): THREE.Object3D
   return group;
 }
 
-function createScenePropMesh(width: number, height: number, length: number): THREE.Object3D {
-  const geometry = new THREE.BoxGeometry(width, height, length);
-  const material = new THREE.MeshStandardMaterial({ color: 0x6b7368, metalness: 0.05, roughness: 0.9 });
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  const group = new THREE.Group();
-  group.add(mesh);
-  mesh.position.y = height / 2;
-  return group;
+function nextSpawnPose(): { x: number; y: number; z: number; yaw: number } {
+  const idx = itemSeq;
+  itemSeq += 1;
+  const spawns = sceneBase?.userData?.spawn_points as
+    | Array<{ x: number; y: number; z: number; yaw: number }>
+    | undefined;
+  let x = (idx % 5) * 3 - 6;
+  let z = ((idx * 2) % 5) * 3 - 6;
+  let yaw = 0;
+  if (spawns && spawns.length > 0) {
+    const sp = spawns[idx % spawns.length];
+    const lap = Math.floor(idx / spawns.length);
+    const jitter = lap > 0 ? lap * 2.8 : 0;
+    x = sp.x + Math.cos(sp.yaw) * jitter;
+    z = sp.z - Math.sin(sp.yaw) * jitter;
+    yaw = sp.yaw;
+  }
+  const y = surfaceYAt(x, z) ?? 0;
+  return { x, y, z, yaw };
 }
 
 function fitShadowCamera(): void {
@@ -1341,6 +1520,10 @@ function fitShadowCamera(): void {
 }
 
 async function loadAssetObject(asset: Asset3D): Promise<THREE.Object3D> {
+  if (isProceduralEquipmentCode(asset.code)) {
+    const maxAniso = Math.min(16, renderer?.capabilities.getMaxAnisotropy() || 1);
+    return buildProceduralEquipmentGroup(asset.code, equipmentLivery.value, maxAniso);
+  }
   if (!asset.has_model || !asset.url) return createPlaceholderMesh(asset);
   const gltf = await new GLTFLoader().loadAsync(asset.url);
   const root = gltf.scene;
@@ -1402,8 +1585,9 @@ async function placeAsset(
         object3d.quaternion.copy(quat);
       }
     } else {
-      object3d.position.set((itemSeq % 5) * 3 - 6, 0, ((itemSeq * 2) % 5) * 3 - 6);
-      itemSeq += 1;
+      const sp = nextSpawnPose();
+      object3d.position.set(sp.x, sp.y, sp.z);
+      object3d.rotation.y = sp.yaw;
     }
     if (transform?.rotation) object3d.rotation.fromArray(transform.rotation as [number, number, number]);
     if (transform?.scale) object3d.scale.fromArray(transform.scale);
@@ -1413,6 +1597,7 @@ async function placeAsset(
       id: transform?.id || `placed_${Date.now()}_${++itemSeq}`,
       code: asset.code,
       label: asset.label,
+      category: asset.category || "地面装备",
       kind: "equipment",
       object3d: markRaw(object3d),
     };
@@ -1432,14 +1617,15 @@ function placeSceneProp(
   transform?: { id?: string; position?: number[]; rotation?: number[]; scale?: number[] },
 ): void {
   if (!scene) return;
-  const [width, height, length] = prop.size;
-  const object3d = createScenePropMesh(width, height, length);
+  const maxAniso = Math.min(16, renderer?.capabilities.getMaxAnisotropy() || 1);
+  const object3d = buildProceduralPropGroup(prop.code, maxAniso, itemSeq + 1);
   object3d.name = prop.code;
   if (transform?.position) {
     object3d.position.fromArray(transform.position);
   } else {
-    object3d.position.set((itemSeq % 5) * 4 - 8, 0, ((itemSeq * 3) % 5) * 4 - 8);
-    itemSeq += 1;
+    const sp = nextSpawnPose();
+    object3d.position.set(sp.x, sp.y, sp.z);
+    object3d.rotation.y = sp.yaw;
   }
   if (transform?.rotation) object3d.rotation.fromArray(transform.rotation as [number, number, number]);
   if (transform?.scale) object3d.scale.fromArray(transform.scale);
@@ -1449,6 +1635,7 @@ function placeSceneProp(
     id: transform?.id || `prop_${Date.now()}_${itemSeq}`,
     code: prop.code,
     label: prop.label,
+    category: "场景物件",
     kind: "scene_prop",
     object3d: markRaw(object3d),
   };
@@ -1802,6 +1989,12 @@ function initThree(): void {
   composer = markRaw(new EffectComposer(renderer, composerTarget));
   composer.setPixelRatio(pixelRatio);
   renderPass = markRaw(new RenderPass(scene, camera));
+  const origSceneRender = renderPass.render.bind(renderPass);
+  renderPass.render = (r, wb, rb, dt, mask) => {
+    origSceneRender(r, wb, rb, dt, mask);
+    lastSceneDrawCalls = r.info.render.calls;
+    lastSceneTriangles = r.info.render.triangles;
+  };
   composer.addPass(renderPass);
   gtaoPass = markRaw(new SceneGTAOPass(scene, camera, width, height));
   gtaoPass.output = GTAOPass.OUTPUT.Default;
@@ -1870,12 +2063,15 @@ function initThree(): void {
   resizeObserver.observe(canvasHost.value);
 
   lastTickTime = performance.now();
+  fpsLastSample = lastTickTime;
+  fpsFrames = 0;
   const tick = () => {
     animationHandle = requestAnimationFrame(tick);
     const now = performance.now();
     const elapsed = THREE.MathUtils.clamp((now - lastTickTime) / 1000, 0, .25);
     const dt = Math.min(.05, elapsed);
     lastTickTime = now;
+    fpsFrames += 1;
     if (orbit) {
       orbit.autoRotate = autoOrbit.value;
       if (!exporting.value) orbit.update(dt);
@@ -1885,12 +2081,24 @@ function initThree(): void {
       photoProjectors?.update(camera.position);
       stepSceneDetailDressing(dt);
       renderFrame(camera);
+
+      if (renderer && now - fpsLastSample >= 500) {
+        viewportTelemetry.fps = Math.round((fpsFrames * 1000) / (now - fpsLastSample));
+        const usingComposer = Boolean(composer) && usePostProcessing();
+        viewportTelemetry.drawCalls = usingComposer ? lastSceneDrawCalls : renderer.info.render.calls;
+        viewportTelemetry.triangles = usingComposer ? lastSceneTriangles : renderer.info.render.triangles;
+        fpsFrames = 0;
+        fpsLastSample = now;
+      }
     }
   };
   tick();
 }
 
 function teardownThree(): void {
+  thumbAbort?.abort();
+  thumbAbort = null;
+  turntableAsset.value = null;
   sceneLoadSeq += 1;
   splatLoadSeq += 1;
   clearSceneSplat();
@@ -2012,7 +2220,14 @@ async function applySessionState(state: SceneSessionState): Promise<void> {
     ...withWeatherDefaults(restoreWeather(state)),
   });
   sceneTextureName.value = state.ground_texture || "";
-  if (state.ground_texture?.startsWith("scene:")) {
+  if (state.ground_texture?.startsWith("proc:")) {
+    const decoded = decodeProceduralTag(state.ground_texture);
+    if (decoded) {
+      applyProceduralScene(decoded, false);
+    } else {
+      resetFlatGround();
+    }
+  } else if (state.ground_texture?.startsWith("scene:")) {
     const mesh = sceneMeshes.value.find((m) => m.code === state.ground_texture?.slice(6));
     if (mesh && mesh.code !== activeSceneCode.value) {
       await loadSceneMesh(mesh, false, currentRoute.value === "3dgs");
@@ -2112,7 +2327,8 @@ function startNewSession(): void {
   sessionId.value = "";
   sessionTitle.value = "未命名场景";
   if (currentRoute.value === "sandbox") {
-    resetFlatGround();
+    if (sandboxMode.value === "procedural") applyProceduralScene(undefined, false);
+    else resetFlatGround();
   }
   sessionMessage.value = "已新建空白放置会话";
 }
@@ -2125,8 +2341,8 @@ async function activateRouteScene(route: WorkspaceRoute): Promise<void> {
 
   const groups = classifiedScenes.value;
   if (route === "sandbox") {
-    resetFlatGround();
-    sessionTitle.value = "平地自由沙盘";
+    applyProceduralScene(undefined, false);
+    sessionTitle.value = "程序化三维沙盘";
     return;
   }
   if (route === "3dgs") {
@@ -2197,12 +2413,23 @@ async function bootstrap(): Promise<void> {
   assetsLoading.value = true;
   assetsError.value = "";
   try {
-    assets.value = await fetchAssets3D(true);
-    assets.value.sort((a, b) => Number(b.code === "Tank_model1") - Number(a.code === "Tank_model1"));
+    const serverAssets = await fetchAssets3D(true);
+    serverAssets.sort((a, b) => Number(b.code === "Tank_model1") - Number(a.code === "Tank_model1"));
+    const proceduralAssets = getProceduralEquipmentAssetList();
+    const seen = new Set(serverAssets.map((a) => a.code));
+    const merged: Asset3D[] = [...serverAssets];
+    for (const pa of proceduralAssets) {
+      if (!seen.has(pa.code)) {
+        merged.push(pa);
+        seen.add(pa.code);
+      }
+    }
+    assets.value = merged.length ? merged : DEMO_ASSETS;
     if (!assets.value.length) {
       assets.value = DEMO_ASSETS;
       assetsError.value = "资产库为空，已载入演示占位体。";
     }
+    refreshEquipmentThumbnails();
     await refreshSessions();
     await refreshTrainingSets();
     await refreshSceneMeshes();
@@ -2318,6 +2545,26 @@ function patchLighting(patch: Partial<SceneLightingState>): void {
 function setLightingModeSafe(mode: LightingMode): void {
   lightingMode.value = mode;
 }
+
+async function downloadProceduralEquipmentGlb(asset: Asset3D): Promise<void> {
+  if (!isProceduralEquipmentCode(asset.code) || exportingEquipmentGlbCode.value) return;
+  exportingEquipmentGlbCode.value = asset.code;
+  exportMessage.value = `正在打包导出「${asset.label}」.GLB 模型…`;
+  try {
+    const blob = await exportProceduralEquipmentGlb(asset.code, equipmentLivery.value);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${asset.code.toLowerCase()}_${equipmentLivery.value}.glb`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    exportMessage.value = `已导出 ${link.download}（${(blob.size / 1024).toFixed(1)} KB）`;
+  } catch (error) {
+    exportMessage.value = `装备 GLB 导出失败：${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    exportingEquipmentGlbCode.value = "";
+  }
+}
 </script>
 
 <template>
@@ -2402,7 +2649,7 @@ function setLightingModeSafe(mode: LightingMode): void {
           </div>
           <div class="viewport-status" role="status">
             <span>{{ exportMessage || (clickPlaceMode ? "点击场景表面放置装备" : "左键环绕 · 右键平移 · 滚轮缩放") }}</span>
-            <span class="mono">{{ placed.length }} 个装备 · 实时光照</span>
+            <span class="mono">{{ placed.length }} 个装备 · {{ viewportTelemetry.fps }} FPS · {{ viewportTelemetry.drawCalls }} DC · {{ (viewportTelemetry.triangles / 1000).toFixed(1) }}k 面</span>
           </div>
         </div>
 
@@ -2433,12 +2680,19 @@ function setLightingModeSafe(mode: LightingMode): void {
                 :lighting-mode="lightingMode"
                 :scene-texture-name="sceneTextureName"
                 :active-scene-code="activeSceneCode"
+                :sandbox-mode="sandboxMode"
+                :procedural-spec="proceduralSpec"
+                :procedural-stats="proceduralStats"
+                :procedural-busy="proceduralBusy"
+                :glb-export-busy="glbExportBusy"
                 @select-scene="loadSceneMesh($event, false, currentRoute === '3dgs')"
                 @open-calibrated2d="emit('openCalibrated2D')"
                 @set-lighting-mode="setLightingModeSafe"
                 @reset-flat-ground="resetFlatGround"
                 @upload-ground-texture="handleUploadGroundTexture"
                 @place-prop="placeSceneProp($event)"
+                @generate-procedural="applyProceduralScene($event, false)"
+                @export-procedural-glb="downloadProceduralGlb"
               />
               <EquipmentPanel
                 :assets="assets"
@@ -2446,10 +2700,16 @@ function setLightingModeSafe(mode: LightingMode): void {
                 :error="assetsError"
                 :click-place-mode="clickPlaceMode"
                 :pending-place-code="pendingPlaceCode"
+                :equipment-livery="equipmentLivery"
+                :exporting-glb-code="exportingEquipmentGlbCode"
+                :thumbnails="equipmentThumbnails"
                 @drag-asset="onAssetDrag"
                 @drag-end="dropActive = false"
                 @toggle-click-place="toggleClickPlace"
                 @cancel-click-place="clickPlaceMode = false"
+                @update-livery="equipmentLivery = $event"
+                @export-equipment-glb="downloadProceduralEquipmentGlb"
+                @inspect-asset="turntableAsset = $event"
               />
             </template>
 
@@ -2588,7 +2848,7 @@ function setLightingModeSafe(mode: LightingMode): void {
             </div>
             <div class="viewport-status" role="status">
               <span>{{ exportMessage || (clickPlaceMode ? "点击场景表面放置装备" : "左键环绕 · 右键平移 · 滚轮缩放") }}</span>
-              <span class="mono">{{ placed.length }} 个装备 · 实时光照</span>
+              <span class="mono">{{ placed.length }} 个装备 · {{ viewportTelemetry.fps }} FPS · {{ viewportTelemetry.drawCalls }} DC · {{ (viewportTelemetry.triangles / 1000).toFixed(1) }}k 面</span>
             </div>
           </div>
 
@@ -2618,12 +2878,19 @@ function setLightingModeSafe(mode: LightingMode): void {
                   :lighting-mode="lightingMode"
                   :scene-texture-name="sceneTextureName"
                   :active-scene-code="activeSceneCode"
+                  :sandbox-mode="sandboxMode"
+                  :procedural-spec="proceduralSpec"
+                  :procedural-stats="proceduralStats"
+                  :procedural-busy="proceduralBusy"
+                  :glb-export-busy="glbExportBusy"
                   @select-scene="loadSceneMesh($event, false, currentRoute === '3dgs')"
                   @open-calibrated2d="emit('close')"
                   @set-lighting-mode="setLightingModeSafe"
                   @reset-flat-ground="resetFlatGround"
                   @upload-ground-texture="handleUploadGroundTexture"
                   @place-prop="placeSceneProp($event)"
+                  @generate-procedural="applyProceduralScene($event, false)"
+                  @export-procedural-glb="downloadProceduralGlb"
                 />
                 <EquipmentPanel
                   :assets="assets"
@@ -2631,10 +2898,16 @@ function setLightingModeSafe(mode: LightingMode): void {
                   :error="assetsError"
                   :click-place-mode="clickPlaceMode"
                   :pending-place-code="pendingPlaceCode"
+                  :equipment-livery="equipmentLivery"
+                  :exporting-glb-code="exportingEquipmentGlbCode"
+                  :thumbnails="equipmentThumbnails"
                   @drag-asset="onAssetDrag"
                   @drag-end="dropActive = false"
                   @toggle-click-place="toggleClickPlace"
                   @cancel-click-place="clickPlaceMode = false"
+                  @update-livery="equipmentLivery = $event"
+                  @export-equipment-glb="downloadProceduralEquipmentGlb"
+                  @inspect-asset="turntableAsset = $event"
                 />
               </template>
               <TransformPanel
@@ -2709,6 +2982,17 @@ function setLightingModeSafe(mode: LightingMode): void {
     :default-reference-url="activeMesh?.source_url || loadedMeta.referenceImageUrl || '/scene-demo/village-source.png'"
     @close="redrawModalOpen = false"
     @recapture="openRedrawStudio"
+  />
+
+  <EquipmentTurntableModal
+    :asset="turntableAsset"
+    :livery="equipmentLivery"
+    :exporting-glb="Boolean(turntableAsset && exportingEquipmentGlbCode === turntableAsset.code)"
+    :load-asset="loadAssetObject"
+    @close="turntableAsset = null"
+    @update-livery="equipmentLivery = $event"
+    @place-asset="(a) => { turntableAsset = null; toggleClickPlace(a); }"
+    @export-glb="downloadProceduralEquipmentGlb"
   />
 </template>
 

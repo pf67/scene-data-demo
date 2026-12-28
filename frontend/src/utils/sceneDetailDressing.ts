@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { ProceduralSceneData } from "../procedural/sceneGenerator";
 import {
   buildRoadSpineFromPolyline,
   clusterPointsToAabbs,
@@ -336,20 +337,19 @@ function extractSceneSpinesAndObstacles(
   const tac = sceneBase.userData?.tacticalMapContext as
     | {
         sizeM?: number;
-        roads?: Array<Array<{ x: number; z: number }>>;
+        roads?: ProceduralSceneData["roads"];
         buildings?: Array<{ x: number; z: number; hw: number; hd: number; rot: number }>;
       }
     | undefined;
 
   if (spines.length === 0 && tac?.roads?.length) {
-    const width = Number(sceneBase.userData?.procedural_spec?.roadWidthM) || 6.5;
-    for (const poly of tac.roads) {
-      const pts3 = poly.map((p) => ({
-        x: p.x,
-        y: (sampleHeight?.(p.x, p.z) ?? 0.02) + 0.02,
-        z: p.z,
+    for (const road of tac.roads) {
+      const pts3 = road.points.map(([x, z]) => ({
+        x,
+        y: (sampleHeight?.(x, z) ?? 0.02) + 0.02,
+        z,
       }));
-      const spine = buildRoadSpineFromPolyline(pts3, width);
+      const spine = buildRoadSpineFromPolyline(pts3, road.widthM);
       if (spine) spines.push(spine);
     }
   }

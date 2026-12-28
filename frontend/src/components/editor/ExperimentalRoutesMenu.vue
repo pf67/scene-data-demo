@@ -46,7 +46,7 @@ onBeforeUnmount(() => {
 const experimentalRoutes: Array<{ route: WorkspaceRoute; countText?: () => string }> = [
   { route: "calibrated", countText: () => `${props.counts.calibrated} 个场景` },
   { route: "3dgs", countText: () => `${props.counts.splat} 个场景` },
-  { route: "sandbox", countText: () => "自由地坪" },
+  { route: "sandbox", countText: () => "3 类预设 · 实时生成" },
 ];
 </script>
 
