@@ -140,24 +140,23 @@ def colmap_intrinsics_to_blender_camera(
 ) -> dict[str, Any]:
     """Map COLMAP PINHOLE intrinsics to exact Blender HORIZONTAL-fit camera + render aspect settings.
 
-    Note: In Blender 4.x with sensor_fit='HORIZONTAL', pixel_aspect_x=fy/fx & pixel_aspect_y=1.0
-    aligns vertical FOV to 2*atan(H/(2*fy)), and shift_x/shift_y use principal-point offset
-    normalized by max(width, height) = width (for landscape images).
+    Blender clamps each pixel aspect component to at least 1. Keep their
+    ratio fy/fx and use horizontal sensor fit even for portrait exposures.
     """
     w = float(width)
     h = float(height)
-    ref_dim = max(w, h)
-    # Effective sensor shift in Blender scales pixel_aspect_x on X vs Y; empirically verified <0.001px
+    if min(w, h, fx, fy) <= 0:
+        raise ValueError("Camera focal lengths and dimensions must be positive")
     return {
         "resolution_x": int(width),
         "resolution_y": int(height),
-        "sensor_fit": "HORIZONTAL" if w >= h else "VERTICAL",
+        "sensor_fit": "HORIZONTAL",
         "sensor_width": float(sensor_width),
-        "lens": float(sensor_width * float(fx) / w) if w >= h else float(sensor_width * float(fy) / h),
-        "shift_x": float((w * 0.5 - float(cx)) / ref_dim),
-        "shift_y": float((float(cy) - h * 0.5) * (float(fx) / float(fy)) / ref_dim),
-        "pixel_aspect_x": float(fy) / float(fx),
-        "pixel_aspect_y": 1.0,
+        "lens": float(sensor_width * float(fx) / w),
+        "shift_x": float((w * 0.5 - float(cx)) / w),
+        "shift_y": float((float(cy) - h * 0.5) * (float(fx) / float(fy)) / w),
+        "pixel_aspect_x": max(1.0, float(fy) / float(fx)),
+        "pixel_aspect_y": max(1.0, float(fx) / float(fy)),
     }
 
 

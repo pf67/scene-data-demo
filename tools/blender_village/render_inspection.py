@@ -30,11 +30,15 @@ def inspection_orbit(spec, count=24):
 def render(directory, spec, count, samples):
     import bpy
     from mathutils import Vector
+    sys.path.insert(0,str(Path(__file__).resolve().parent))
+    from render_policy import cpu_only,configure_cpu,still
 
     scene = bpy.context.scene
     settings = bpy.context.preferences.addons["cycles"].preferences
     scene.render.engine = "CYCLES"
-    for backend in ("OPTIX", "CUDA", "HIP", "METAL"):
+    if cpu_only():
+        configure_cpu(scene,samples)
+    for backend in (() if cpu_only() else ("OPTIX", "CUDA", "HIP", "METAL")):
         try:
             settings.compute_device_type = backend
             settings.refresh_devices()
@@ -78,7 +82,7 @@ def render(directory, spec, count, samples):
         direction = Vector((tx, -tz, ty)) - camera.location
         camera.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
         scene.render.filepath = str(directory / frame["filename"])
-        bpy.ops.render.render(write_still=True)
+        still(scene,"inspection")
     (directory / "views.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
 
 

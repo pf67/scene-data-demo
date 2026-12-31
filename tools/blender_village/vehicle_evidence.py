@@ -11,9 +11,9 @@ import numpy as np
 from shapely.geometry import Polygon
 
 
-def cached_vehicle_boxes(rgb: np.ndarray) -> list[dict] | None:
+def cached_vehicle_boxes(rgb: np.ndarray, path: Path | None = None) -> list[dict] | None:
     """Sample detections are tied to decoded pixels, never to the filename."""
-    path = Path(__file__).with_name("vehicle_observations.json")
+    path = path if path is not None else Path(__file__).with_name("vehicle_observations.json")
     if not path.is_file():
         return None
     key = hashlib.sha256(np.ascontiguousarray(rgb)).hexdigest()
@@ -109,9 +109,11 @@ def _fit_sedan(box, patch, eye, rotation, k, road_axis):
     }
 
 
-def vehicles_from_boxes(rgb, detections, camera, intrinsics, buildings, road, max_cars):
+def vehicles_from_boxes(rgb, detections, camera, intrinsics, buildings, road, max_cars, *, audit=None):
     """Return nonoverlapping solid cars plus all reliable image footprints for ground cleanup."""
     obstacles = [Polygon(b["footprint_xz"]).buffer(.06) for b in buildings]
+    counts = dict(candidates=len(detections), weak_or_invalid=0, clipped_or_small=0,
+                  scale_mismatch=0, building_conflict=0, car_conflict=0, limited=0)
     cars, masked = [], []
     h, w = rgb.shape[:2]
     eye = np.asarray(camera["eye_w"])
@@ -125,9 +127,11 @@ def vehicles_from_boxes(rgb, detections, camera, intrinsics, buildings, road, ma
     for det in sorted(detections, key=lambda item: item.get("score", 1.), reverse=True):
         box = np.asarray(det["box"], dtype=float)
         if det.get("score", 1.) < .30 or not np.isfinite(box).all():
+            counts["weak_or_invalid"] += 1
             continue
         x0, y0, x1, y1 = np.rint(box).astype(int)
         if min(x0, y0, w - x1, h - y1) < 0 or min(x1-x0, y1-y0) < 6:
+            counts["clipped_or_small"] += 1
             continue
         road_axis = None
         if projected_road is not None:
@@ -139,15 +143,21 @@ def vehicles_from_boxes(rgb, detections, camera, intrinsics, buildings, road, ma
                 road_axis = tangent / max(np.linalg.norm(tangent), 1.e-6)
         car = _fit_sedan(box.tolist(), rgb[y0:y1, x0:x1], eye, rotation, intrinsics, road_axis)
         if car is None:
+            counts["scale_mismatch"] += 1
             continue
         masked.append(car)
-        if len(cars) >= max_cars:
-            continue
         poly = Polygon(_footprint(np.array(car["xz"]), car["yaw_rad"], .05))
-        if any(other.intersects(poly) for other in obstacles):
+        hit = next((i for i, other in enumerate(obstacles) if other.intersects(poly)), None)
+        if hit is not None:
+            counts["building_conflict" if hit < len(buildings) else "car_conflict"] += 1
+            continue
+        if len(cars) >= max_cars:
+            counts["limited"] += 1
             continue
         obstacles.append(poly)
         car["id"] = f"car_{len(cars):02d}"
         car["confidence"] = round(det.get("score", 1.), 4)
         cars.append(car)
+    if audit is not None:
+        audit.update(counts, placed=len(cars), masked=len(masked))
     return cars, masked

@@ -9,6 +9,12 @@ from dataclasses import dataclass
 import math
 import numpy as np
 
+# Callers intentionally release their temporary runtime path after import.
+if __package__:
+    from .stepped_shell import geometry as step_geometry, default_row
+else:
+    from stepped_shell import geometry as step_geometry, default_row
+
 
 @dataclass(frozen=True)
 class Opening:
@@ -31,6 +37,7 @@ def entrance_edge(building):
         (wall["role"] == "shopfront", min(2.4, wall["neighbor_gap_m"]) * wall["length_m"], i)
         for i, wall in enumerate(building["walls"])
         if wall["role"] != "party_wall" and wall["length_m"] >= 3 and wall["neighbor_gap_m"] >= .9
+        and i!=building.get("return_edge")
     ]
     return max(candidates)[-1] if candidates else None
 
@@ -38,7 +45,32 @@ def entrance_edge(building):
 def wall_openings(building, edge, length, height):
     """Keep sill, lintel and corner clearances even on short, low outbuildings."""
     wall = building["walls"][edge]
-    if wall["role"] == "party_wall" or length < 3. or height < 2.25:
+    if "apertures" in wall:
+        if wall["role"] == "party_wall" and wall["apertures"]:
+            raise ValueError("Cannot place observed openings on a shared wall")
+        holes = sorted((Opening(**row) for row in wall["apertures"]), key=lambda h: (h.bottom,h.x))
+        for i, h in enumerate(holes):
+            if (h.kind not in ("window","door","shutter") or
+                    not all(math.isfinite(n) for n in (h.x,h.bottom,h.width,h.height,h.depth)) or
+                    not .25 <= h.width <= length-.4 or h.height < .35 or h.bottom < .04 or
+                    h.bottom+h.height > height-.15 or h.x-h.width/2 < .20 or
+                    h.x+h.width/2 > length-.20 or
+                    not (.1<=h.depth<=.23 or (h.kind=="shutter" and h.x in wall.get("dark_bays",())
+                                              and .43<=h.depth<=1.50) or
+                         (h.kind=="shutter" and building.get("garage_return") and
+                          h.x in wall.get("sectional_centers",()) and .23<h.depth<=1.20 and
+                          any(Opening(**r["opening"])==h for r in wall.get("stepped_panels",()))))):
+                raise ValueError("Observed opening outside the safe wall boundary")
+            if any(abs(a.x-h.x)<(a.width+h.width)/2+.14 and
+                   min(a.bottom+a.height,h.bottom+h.height)>max(a.bottom,h.bottom)-.12 for a in holes[:i]):
+                raise ValueError("Observed openings overlap or leave insufficient frame clearance")
+        return holes
+    if wall["role"] == "party_wall" or edge==building.get("return_edge") or length < 3. or height < 2.25:
+        return []
+    end=building.get("end_transition")
+    # At this measured end the former floor count and default entrance
+    # depended on an incorrect absolute elevation. Keep explicit frames only.
+    if end and edge==end["edge"]:
         return []
     seed = int(building["index"]) * 13 + edge * 7
     primary = entrance_edge(building)
@@ -54,7 +86,9 @@ def wall_openings(building, edge, length, height):
 
     # Some terraced houses under low pitched eaves still have two full rows
     # of windows. The roof rise is excluded from the measured wall height.
-    floors = min(3, max(1, int(height / 2.30)))
+    capacity = max(1, int(height / 2.30))
+    # Do not assign another storey to a tall ground floor or a high eave.
+    floors = min(3, capacity, max(1, int(building.get("stories", capacity))))
     pitch = height / floors
     usable = length - .86
     bays = max(1, min(14, round(usable / (2.55 + .15 * (seed % 4)))))
@@ -89,7 +123,12 @@ def wall_openings(building, edge, length, height):
             width = min(size, spacing - .42)
             sill = min(1.06, pitch * .315)
             win_h = min(1.57, pitch - sill - .44)
+            if end and floors==1:
+                sill=min(sill+max(0.,end["grade"]),height-win_h-.32)
             openings.append(Opening("window", x, level * pitch + sill, width, win_h, .145))
+    if any(f["kind"]=="lower_landing" for f in building.get("revisit_structures",())):
+        geo=step_geometry(building)
+        openings=default_row(building,edge,openings,geo)
     return openings
 
 
@@ -107,13 +146,13 @@ def plinth_spans(length, openings):
         yield cursor, length
 
 
-def chimney_positions(top, rise):
+def chimney_positions(top, rise, ridge_axis=None):
     """Positions lie on the same long-axis ridge as the two sloping roof faces."""
     first = np.asarray(top)
     if len(first) != 4 or rise <= .05:
         return
     lengths = np.linalg.norm(first - np.roll(first, -1, axis=0), axis=1)
-    if lengths[0] + lengths[2] < lengths[1] + lengths[3]:
+    if (ridge_axis == 1 if ridge_axis is not None else lengths[0] + lengths[2] < lengths[1] + lengths[3]):
         first = np.roll(first, -1, axis=0)
     a, b, c, d = first
     start, end = (a + d) * .5, (b + c) * .5
@@ -186,6 +225,62 @@ def recess_wall(bm, origin, along, length, height, normal, openings):
             j = (i + 1) % 4
             add([rim+i, rim+j, back+j, back+i])
         add([back, back+1, back+2, back+3])
+
+
+def stepped_recess(bm, origin, along, normal, openings, profile):
+    """Preserve both top corners of a roof break and carve the same closed recesses."""
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+    if not openings:
+        return
+    u, n = [Vector((v[0],-v[2],0.)) for v in (along,normal)]
+    base = Vector((origin[0],-origin[2],0.))
+    up = Vector((0.,0.,1.))
+    expected = [base+u*x+up*y for x,y in profile]
+    eligible = [face for face in bm.faces if len(face.verts)==len(expected)
+                and all(min((p-v.co).length for v in face.verts)<.002 for p in expected)]
+    if len(eligible)!=1:
+        raise ValueError("Ambiguous stepped facade boundary")
+    wall, = eligible
+    loops = [min(wall.loops,key=lambda loop:(loop.vert.co-p).length_squared) for p in expected]
+    tex = bm.loops.layers.uv.active
+    verts = [loop.vert for loop in loops]
+    uv = [loop[tex].uv.copy() for loop in loops]
+    bm.faces.remove(wall)
+    m = len(profile)
+    edges = [(j,(j+1)%m)for j in range(m)]
+    coords = list(profile)
+    for op in openings:
+        offset=len(coords)
+        edges.extend((offset+j,offset+(j+1)%4) for j in range(4))
+        for x,y in op.corners():
+            coords.append((x,y))
+            verts.append(bm.verts.new(base+u*x+up*y))
+            uv.append(uv[0]+(uv[1]-uv[0])*(x/profile[1][0])+(uv[m-1]-uv[0])*(y/profile[-1][1]))
+    _,_,triangles,indices,_,_=delaunay_2d_cdt([Vector(p)for p in coords],edges,[],1,1.e-6)
+    if len(indices)!=len(coords) or any(len(group)!=1 for group in indices):
+        raise ValueError("An opening touches the roof transition")
+    def emit(ids):
+        face=bm.faces.new([verts[j] for j in ids])
+        for loop,j in zip(face.loops,ids):
+            loop[tex].uv=uv[j]
+    for tri in triangles:
+        ids=[indices[j][0] for j in tri]
+        if min(ids)>=m and len({(j-m)//4 for j in ids})==1:
+            continue
+        x,y=np.mean([coords[j]for j in ids],axis=0)
+        if y < np.interp(x,*np.asarray(profile[2:][::-1]).T):
+            emit(ids)
+    for k,op in enumerate(openings):
+        front=m+4*k
+        rear=len(verts)
+        for j in range(4):
+            verts.append(bm.verts.new(verts[front+j].co-n*op.depth))
+            uv.append(uv[front+j])
+        for j in range(4):
+            a=(j+1)%4
+            emit([front+j,front+a,rear+a,rear+j])
+        emit([rear+j for j in range(4)])
 
 
 def add_casing(bm, center, along, normal, opening):

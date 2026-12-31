@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 ADDON_PATH = Path(__file__).resolve().parent / "blender_bridge_addon.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_BLENDER_CANDIDATES = (
     r"D:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
@@ -24,13 +25,18 @@ DEFAULT_BLENDER_CANDIDATES = (
 
 
 def find_blender_binary(preferred: str | Path | None = None) -> Path:
-    """Locate Blender 4.5/4.2 executable from explicit arg, BLENDER_BIN env var, standard paths, or PATH."""
+    """Locate Blender 4.5/4.2 executable from explicit arg, BLENDER_BIN, bundled vendor, standard paths, or PATH."""
     candidates: list[Path] = []
     if preferred:
         candidates.append(Path(preferred))
     env_bin = os.environ.get("BLENDER_BIN", "").strip()
     if env_bin:
         candidates.append(Path(env_bin))
+    vendor_blender = REPO_ROOT / "vendor" / "blender"
+    candidates.append(vendor_blender / "current" / "blender")
+    if vendor_blender.is_dir():
+        for unpacked in sorted(vendor_blender.glob("blender-*/blender"), reverse=True):
+            candidates.append(unpacked)
     for item in DEFAULT_BLENDER_CANDIDATES:
         candidates.append(Path(item))
     which_bin = shutil.which("blender")
@@ -40,7 +46,7 @@ def find_blender_binary(preferred: str | Path | None = None) -> Path:
         if cand.is_file():
             return cand
     raise FileNotFoundError(
-        "Could not locate blender.exe (checked BLENDER_BIN, D:/Program Files/Blender Foundation/Blender 4.5|4.2, PATH)"
+        "Could not locate blender executable (checked preferred, BLENDER_BIN, vendor/blender, standard Windows paths, PATH)"
     )
 
 
@@ -162,6 +168,8 @@ def run_blender_script(
     """Execute a dedicated Blender modeling/baking/export script with --factory-startup -b."""
     exe = find_blender_binary(blender_bin)
     args = [str(exe), "--factory-startup", "--python-exit-code", "1", "-b"]
+    if os.environ.get("PHOTO3D_CPU_ONLY")=="1":
+        args.extend(["--disable-autoexec","-t",os.environ.get("PHOTO3D_CPU_THREADS","3")])
     if blend_path and blend_path.is_file():
         args.append(str(blend_path))
     args.extend(["--python", str(script_path)])

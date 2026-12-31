@@ -42,9 +42,23 @@ from layout_solver import (  # noqa: E402
 from prepare_evidence import _edge_neighbor_gap, build_courtyard_network, laplacian_sharpness  # noqa: E402
 from site_features import extract_outbuildings, ground_classes, ground_confidence, object_mask, trace_boundaries
 from reconstruct_bev_dsm import _huber_affine_depth_fit, _install_da3_optional_shims  # noqa: E402
-from synthesize_multiview import synthesize_novel_views  # noqa: E402
 from visual_qc import run_visual_qc  # noqa: E402
 from vehicle_evidence import cached_vehicle_boxes, vehicle_ground_mask, vehicles_from_boxes  # noqa: E402
+
+
+def offline_depth_model(api, model_id: str):
+    """Open the exact local snapshot without constructing a Hub HTTP client."""
+    from huggingface_hub import try_to_load_from_cache
+    directory = Path(model_id)
+    if not directory.is_dir():
+        config = try_to_load_from_cache(model_id, "config.json")
+        if not isinstance(config, str):
+            raise FileNotFoundError(f"Missing local depth model configuration for {model_id}")
+        directory = Path(config).parent
+    for filename in ("config.json", "model.safetensors"):
+        if not (directory / filename).is_file():
+            raise FileNotFoundError(f"Missing {filename} in the local {model_id} snapshot")
+    return api.DepthAnything3.from_pretrained(str(directory), local_files_only=True)
 
 
 def run_da3_single_photo(
@@ -64,8 +78,8 @@ def run_da3_single_photo(
         rgb_full = np.asarray(im.convert("RGB"), dtype=np.uint8)
     full_h, full_w = rgb_full.shape[:2]
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = da3_api.DepthAnything3.from_pretrained(model_id).to(device)
+    device = "cuda" if os.getenv("PHOTO3D_CPU_ONLY") != "1" and torch.cuda.is_available() else "cpu"
+    model = offline_depth_model(da3_api, model_id).to(device)
     pred = model.inference([str(photo_path)], process_res=process_res, export_dir=None)
 
     d_proc = pred.depth[0].astype(np.float64)
@@ -117,7 +131,7 @@ def detect_semantics_gdino(
 
         proc = AutoProcessor.from_pretrained(model_id, local_files_only=True)
         model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id, local_files_only=True)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = "cuda" if os.getenv("PHOTO3D_CPU_ONLY") != "1" and torch.cuda.is_available() else "cpu"
         model = model.to(device)
     except Exception as exc:
         print(f"[INFO] GroundingDINO not cached locally ({exc.__class__.__name__}); using pure nDSM + photometric extraction.")
@@ -402,6 +416,46 @@ def project_world_to_photo(
     return np.stack([u, v], axis=-1), z
 
 
+def source_coverage(pose, depth, bev):
+    """Fraction of the *input* supported by the BEV, including the lower half of the photo."""
+    pts = pose["pts_world"]
+    valid = pose["valid_mask_flat"] & np.isfinite(pts).all(axis=1)
+    shape = depth.shape if len(pts) == depth.size else depth[::2, ::2].shape
+    if len(pts) != math.prod(shape):
+        raise ValueError("Camera samples and depth resolution differ")
+    x0, x1, z0, z1 = bev["bounds_xz"]
+    x, y, z = pts.T
+    inside = valid & (x >= x0) & (x < x1) & (z >= z0) & (z < z1)
+    used = inside & (y >= -3.) & (y <= 30.)
+    cut = (shape[0] // 2) * shape[1]
+    return {"in_bounds": round(float(inside.sum() / max(1, valid.sum())), 5),
+            "used": round(float(used.sum() / max(1, valid.sum())), 5),
+            "foreground": round(float(used[cut:].sum() / max(1, valid[cut:].sum())), 5)}
+
+
+def observed_window(points, valid, span=240.):
+    """Place the fixed-resolution map over the densest block of source rays.
+
+    A low camera makes the most distant few rows span hundreds of metres.
+    Histogram bins represent original observations, not area in world space.
+    """
+    xz = points[valid & np.isfinite(points).all(axis=1)][:, [0, 2]]
+    if len(xz) < 100:
+        raise ValueError("Not enough finite photo samples for a scene window")
+    # Keep a small margin around the supported block. Bound memory even at the horizon.
+    lo, hi = np.percentile(xz, [.1, 99.9], axis=0)
+    bin_width = max(1., float(np.max(hi - lo)) / 1024.)
+    bins = max(2, round((span - 16.) / bin_width))
+    lengths = np.maximum(bins, np.ceil((hi - lo) / bin_width).astype(int) + 1)
+    hist, _, _ = np.histogram2d(xz[:, 0], xz[:, 1], bins=lengths,
+                                range=list(zip(lo, lo + lengths * bin_width)))
+    sat = np.pad(hist.cumsum(0).cumsum(1), ((1,0),(1,0)))
+    scores = sat[bins:,bins:] - sat[:-bins,bins:] - sat[bins:,:-bins] + sat[:-bins,:-bins]
+    index = np.array(np.unravel_index(scores.argmax(), scores.shape))
+    center = lo + (index + bins*.5) * bin_width
+    return np.where(hi - lo < span - 16., (lo + hi) / 2., center)
+
+
 def rasterize_single_view_bev(
     pts_world: np.ndarray,
     pts_rgb: np.ndarray,
@@ -410,9 +464,11 @@ def rasterize_single_view_bev(
     *,
     max_span_m: float = 240.0,
     max_grid: int = 680,
+    center_xz=None,
+    floor_limit: float = -3.,
 ) -> dict[str, Any]:
     """Rasterize ground-aligned metric points into BEV orthophoto, hole-filled DTM, nDSM, and road/veg priors."""
-    v = valid_flat & np.isfinite(pts_world).all(axis=1) & (pts_world[:, 1] >= -3.0) & (pts_world[:, 1] <= 30.0)
+    v = valid_flat & np.isfinite(pts_world).all(axis=1) & (pts_world[:, 1] >= floor_limit) & (pts_world[:, 1] <= 30.0)
     pw = pts_world[v]
     rgb = pts_rgb[v]
     conf = np.maximum(pts_conf[v], 0.2)
@@ -422,6 +478,9 @@ def rasterize_single_view_bev(
     cx_b, cz_b = 0.5 * (x0 + x1), 0.5 * (z0 + z1)
     hx = min(max_span_m * 0.5, max(24.0, (x1 - x0) * 0.5 + 8.0))
     hz = min(max_span_m * 0.5, max(24.0, (z1 - z0) * 0.5 + 8.0))
+    if center_xz is not None:
+        cx_b, cz_b = center_xz
+        hx = hz = max_span_m * .5
     bx0, bx1 = round(cx_b - hx, 1), round(cx_b + hx, 1)
     bz0, bz1 = round(cz_b - hz, 1), round(cz_b + hz, 1)
 
@@ -563,6 +622,7 @@ def rasterize_single_view_bev(
         "gh": gh,
         "dsm": dsm,
         "dtm": dtm,
+        "terrain_low": low_filled,
         "ndsm": ndsm,
         "ortho": ortho,
         "obs_count": obs_count,
@@ -583,7 +643,7 @@ def extract_road_centerline(
     """Fit a smooth multi-station carriageway centerline through the dominant paved street corridor."""
     res_m = float(bev["res_m"])
     xx, zz = bev["xx"], bev["zz"]
-    road_mask = bev["road_prior"].copy()
+    road_mask = bev.get("road_axis_prior", bev["road_prior"]).copy()
 
     # Reinforce with GDINO road boxes if present
     road_dets = (detections or {}).get("roads", [])
@@ -631,7 +691,7 @@ def extract_road_centerline(
         road_info = build_regularized_road(centerline_xz, carriageway_half_width=3.2, apron_width=1.4, ext_m=140.0)
         return {"centerline_xz": centerline_xz.tolist(), "detected": False, **road_info}
 
-    if best_id < 0:
+    if best_id < 0 or bev.get("no_road_axis"):
         return no_road()
 
     pts_r = np.column_stack([xx[cc_lbl == best_id], zz[cc_lbl == best_id]])
@@ -792,7 +852,7 @@ def _sample_quad_median_rgb(
     return np.median(ref_rgb[vi, ui].astype(np.float32), axis=0)
 
 
-def level_photo_points(pose: dict, depth: np.ndarray, bev: dict) -> tuple[np.ndarray, np.ndarray]:
+def level_photo_points(pose: dict, depth: np.ndarray, bev: dict, *, limit=.10) -> tuple[np.ndarray, np.ndarray]:
     """Flatten the estimated terrain to the editor floor along each source ray.
 
     Moving only Y changes the apparent positions of the roofs and roads. Scale
@@ -810,7 +870,7 @@ def level_photo_points(pose: dict, depth: np.ndarray, bev: dict) -> tuple[np.nda
     dy = eye[1] - points[:, 1]
     good = pose["valid_mask_flat"] & (dy > max(2., .2 * eye[1]))
     ratio = np.ones_like(dy)
-    ratio[good] += np.clip(base.ravel()[good] / dy[good], -.10, .10)
+    ratio[good] += np.clip(base.ravel()[good] / dy[good], -limit, limit)
     corrected = eye + (points - eye) * ratio[:, None]
     full_ratio = cv2.resize(ratio.reshape(shape), depth.shape[::-1], interpolation=cv2.INTER_LINEAR)
     return corrected, depth * full_ratio
@@ -1161,6 +1221,8 @@ def extract_trees_from_bev(
         green = green | compute_green_mask(bev["ortho"])
     valid = (bev.get("obs_count", np.ones_like(ndsm)) > 0) & np.isfinite(ndsm)
     vegetation = green & valid & (free > 0)
+    if "observed_roofs" in bev:
+        vegetation &= ~bev["observed_roofs"]
     # A single coloured depth spike at an eave is not canopy support.
     elevated = vegetation & (ndsm > 1.2)
     sigma = max(.75, .70 / res_m)
@@ -1193,6 +1255,8 @@ def extract_trees_from_bev(
         # The local thickness of a green elevated strip controls the clipped
         # hedge width. Overlapping crowns follow bends instead of a grid.
         low = vegetation & (ndsm >= .52) & (ndsm < 2.4) & (occupied == 0)
+        if "shrub_support" in bev:
+            low &= bev["shrub_support"] & (bev["paving_classes"][:,:,0]<.38)
         near = cv2.blur(low.astype(np.float32), (3, 3))
         low &= near >= .44
         patch = cv2.morphologyEx(low.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
@@ -1228,7 +1292,9 @@ def extract_parked_cars(
     """Place parked vehicles from GDINO detections or strict roadside compactness candidates."""
     car_dets = (detections or {}).get("cars", [])
     if rgb is not None and car_dets:
-        cars, masked = vehicles_from_boxes(rgb, car_dets, cam_pose, intrinsics_k, buildings, road_info, max_cars)
+        bev["vehicle_filter"] = {}
+        cars, masked = vehicles_from_boxes(rgb, car_dets, cam_pose, intrinsics_k, buildings, road_info, max_cars,
+                                           audit=bev["vehicle_filter"])
         bev["vehicle_mask"] = vehicle_ground_mask(masked, bev["bounds_xz"], bev["ndsm"].shape)
         return cars
     if not road_info.get("detected", True):
@@ -1431,6 +1497,23 @@ def build_adaptive_ground_texture(
     ground = np.empty((size, size, 3), dtype=np.uint8)
     rough = np.empty((size, size), dtype=np.uint8)
     road_weight = pavement * support + (1. - support) * paved_fill
+    # Preserve road edges and lane paint, without stretching an entire street
+    # over junctions. Only measured road stations get the neutral asphalt fill.
+    corridor = None
+    if bev.get("evidence_pipeline") and road_info.get("detected") and len(road_info.get("road_polygon_xz",()))>=3:
+        rc = np.zeros_like(support, dtype=np.uint8)
+        poly = (np.asarray(road_info["road_polygon_xz"])-[bx_m0,bz_m0])/res_m-.5
+        cv2.fillPoly(rc,[np.rint(poly).astype(np.int32)],1)
+        corridor = cv2.GaussianBlur(rc.astype(np.float32),(0,0),max(.5,.24/res_m))
+        corridor *= 1.-.85*cv2.GaussianBlur(grass.astype(np.float32),(0,0),max(.5,.4/res_m))
+        corridor = np.maximum(corridor,bev.get("observed_pavement",0.))
+        road_weight = np.maximum(road_weight,corridor)
+        asphalt = asphalt.mean(axis=2,keepdims=True)*.8+asphalt*.2
+    if bev.get("street_record"):
+        from street_evidence import paved_appearance
+    if "paving_classes" in bev:
+        from ground_materials import lay_paving
+        semantic = bev.get("observed_pavement",np.zeros_like(support))
     for start in range(0, size, 128):
         rows = slice(start, start + 128)
         xx, zz = np.meshgrid(gx, gz[rows])
@@ -1482,11 +1565,41 @@ def build_adaptive_ground_texture(
         weight *= 1. - sample(blocked)
         weight[contact_occ[rows] == 255] = 0
         blend = fill + (obs - fill) * weight[:, :, None]
+        if corridor is not None:
+            lane=sample(corridor)[:,:,None]
+            # Preserve observed luminance detail without transferring blue/green
+            # cast shadows as permanently coloured parallel streaks.
+            local=blend.mean(axis=2,keepdims=True)
+            tone=road_tex+np.clip(local-road_tex.mean(axis=2,keepdims=True),-26.,22.)*.42
+            if buildings:
+                tone[marking]=obs[marking]
+            blend+=lane*(tone-blend)
+            # Low-saturation repair for unsupported pavement near the road.
+            paved=(sample(paved_fill)>.70)&(sample(grass.astype(np.float32))<.2)
+            neutral=blend.mean(axis=2,keepdims=True)
+            blend[paved]=(.4*blend+.6*neutral)[paved]
+        rough_weight = sample(road_weight)
+        if "paving_classes" in bev:
+            coverage = lay_paving(sample(bev["paving_classes"]),sample(semantic),blend,tiled,road_tex,noise[rows])
+            rough_weight = np.maximum(rough_weight,coverage)
+        if bev.get("street_record"):
+            inside = paved_appearance(sample(bev["street_field"]), bev["street_record"], blend,
+                                      road_tex, noise[rows], sample(grass.astype(np.float32)))
+            rough_weight = np.maximum(rough_weight, inside)
         # Contact tint only where evidence is missing. Do not bake another
         # dark halo over shadows already present in the source photograph.
         blend *= (1.0 - (0.16 / 255.0) * ao_blur[rows] * (1.0 - weight))[:, :, None]
         ground[rows] = np.clip(blend, 0, 255).astype(np.uint8)
-        rough[rows] = np.clip(232 - 29 * sample(road_weight) + noise[rows] * 0.4, 60, 248).astype(np.uint8)
+        rough[rows] = np.clip(232 - 29 * rough_weight + noise[rows] * 0.4, 60, 248).astype(np.uint8)
+    if bev.get("garden_cover"):
+        from lawn_finish import apply as apply_garden
+        apply_garden(ground,rough,ground_bounds,bev["garden_cover"])
+    if any(b.get("end_apron",{}).get("shade") for b in buildings):
+        from shaded_ground import finish as apply_shaded
+        apply_shaded(ground,ground_bounds,buildings,rough)
+    if any(q["kind"]=="ground_border" for b in buildings for q in b.get("revisit_structures",[])):
+        from ground_border import apply_surface
+        apply_surface(ground,ground_bounds,buildings,rough)
     rough_u8 = cv2.resize(rough, (1024, 1024), interpolation=cv2.INTER_AREA)
     ground_path = out_dir / "farmland_ground_albedo.jpg"
     rough_path = out_dir / "farmland_ground_roughness.jpg"
@@ -1618,8 +1731,8 @@ def run_da3_multiview_refinement(
     import depth_anything_3.api as da3_api
 
     da3_api.align_poses_umeyama = lambda pred_ext, in_ext, *a, **kw: (None, None, 1.0, pred_ext)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = da3_api.DepthAnything3.from_pretrained(model_id).to(device)
+    device = "cuda" if os.getenv("PHOTO3D_CPU_ONLY") != "1" and torch.cuda.is_available() else "cpu"
+    model = offline_depth_model(da3_api, model_id).to(device)
     pred = model.inference(
         paths,
         extrinsics=np.stack(exts),
@@ -1837,6 +1950,8 @@ def _assemble_and_write_spec(
     manifest: dict[str, Any],
     anchor_buildings: list[dict[str, Any]] | None = None,
     residential_storeys: int | None = None,
+    all_eligible_cars: bool = False,
+    refine_layout=None,
 ) -> tuple[dict[str, Any], Path, dict[str, Any]]:
     """Build buildings/trees/cars/walls/ground atlas from BEV + cameras and write village_spec.json."""
     rgb_u8 = da3["rgb_u8"]
@@ -1905,7 +2020,10 @@ def _assemble_and_write_spec(
     else:
         buildings = bldg_out["buildings"]
         layout_audit = bldg_out["layout_audit"]
-    parked_cars = extract_parked_cars(bev, buildings, road_info, detections, cam_pose, da3["intrinsics"], rgb=rgb_u8)
+    # Preserve the legacy preview budget outside the portable reconstruction workflow.
+    limit = max(64, len(detections.get("cars", []))) if all_eligible_cars else 64
+    parked_cars = extract_parked_cars(bev, buildings, road_info, detections, cam_pose, da3["intrinsics"],
+                                      rgb=rgb_u8, max_cars=limit)
     sheds = extract_outbuildings(bev, buildings, road_info)
 
     all_polys = [np.asarray(b["footprint_xz"], dtype=np.float64) for b in buildings]
@@ -1927,6 +2045,49 @@ def _assemble_and_write_spec(
     shrubs = []
     trees = extract_trees_from_bev(bev, footprints, road_info, shrubs_out=shrubs,
                                    courtyard_walls=cw_walls + fences, parked_cars=parked_cars)
+    if detections.get("observed_tree_boxes"):
+        from tree_evidence import add_observed_trees
+        bev["tree_filter"] = add_observed_trees(
+            bev, detections["observed_tree_boxes"], cam_pose, da3["intrinsics"], da3["image_size"],
+            footprints, trees, shrubs, parked_cars, road_info, cw_walls + fences)
+    # The portable workflow can now solve *after* identifying protected objects
+    # and *before* the ground texture and camera visibility become fixed.
+    survey_meta = {}
+    if refine_layout is not None:
+        bev["evidence_pipeline"]=True
+        survey_meta = refine_layout(buildings, cameras, bev, road_info, parked_cars, sheds, trees, da3, cam_pose)
+        layout_audit = audit_layout_geometry(buildings, road_info["centerline_xz"],
+                                             road_info["road_polygon_xz"], road_info["road_apron_polygon_xz"])
+        if layout_audit["verdict"] != "pass":
+            raise RuntimeError(f"Refined layout audit failed: {layout_audit}")
+        if any(survey_meta["layout_fit"].get(k) for k in ("changed", "recovered", "joined", "supplemental_cars", "stereo_envelope")):
+            footprints = buildings + sheds
+            polygons = [np.asarray(b["footprint_xz"], dtype=np.float64) for b in buildings]
+            edges, _ = build_courtyard_network(buildings, polygons, road_info["road_polygon_xz"],
+                                                road_info["centerline_xz"], parked_cars, road_info["road_apron_polygon_xz"])
+            cw_walls = [{**w, "height_m":min(float(w.get("height_m",1.1)),1.05),
+                         "swatch":"plaster_warm" if i%2==0 else "plaster_grey"} for i,w in enumerate(edges[:55])]
+            structures = trace_boundaries(bev, footprints, cw_walls)
+            fences = [seg for seg in structures if seg["kind"] == "fence"]
+            # Retain the accepted tree and car identities. Recompute only the procedural infill.
+            shrubs = []
+            extract_trees_from_bev(bev, footprints, road_info, shrubs_out=shrubs,
+                                   courtyard_walls=cw_walls+fences, parked_cars=parked_cars)
+            shrubs = [p for p in shrubs if all(np.linalg.norm(np.asarray(p["xz"])-t["xz"]) >
+                                               p["radius_m"]+.32 for t in trees)]
+    if survey_meta.get("layout_fit",{}).get("stereo_envelope"):
+        from stereo_structures import protect_site
+        survey_meta["detail_evidence"]["structure_clearance"]=protect_site(
+            buildings,cw_walls,shrubs,survey_meta["detail_evidence"].get("basins",[]))
+        from courtyard_visibility import remove_occluding_guesses
+        cloud=bev.pop("courtyard_probes",None)
+        survey_meta["detail_evidence"]["through_walls"]=remove_occluding_guesses(
+            cw_walls,cloud,cameras,dict(ref=bev.get("primary_stereo"),**bev.get("supplement_depth",{})))
+        del cloud
+    if survey_meta.get("measured_street"):
+        from street_props import clear_kerbs
+        structures, removed = clear_kerbs(structures,survey_meta["measured_street"])
+        survey_meta["detail_evidence"]["removed_kerbs"] = removed
     bev["object_mask"] = object_mask(bev, footprints, trees, shrubs, cw_walls + fences)
     bx0, bx1, bz0, bz1 = bev["bounds_xz"]
     ground_bounds = [round(bx0 - 65.0, 1), round(bx1 + 65.0, 1), round(bz0 - 75.0, 1), round(bz1 + 75.0, 1)]
@@ -1943,6 +2104,7 @@ def _assemble_and_write_spec(
     mv_count = sum(1 for c in cameras if c.get("allow_facade_bake"))
     spec = {
         "version": 3,
+        **survey_meta,
         "map_id": scene_code,
         "source_image": str(photo_path),
         "ref_clean_image": str(ref_clean_path.resolve()),
@@ -1972,7 +2134,7 @@ def _assemble_and_write_spec(
         "road_right_edge_xz": road_info["road_right_edge_xz"],
         "road_centerline_xz": road_info["centerline_xz"],
         "layout_audit": layout_audit,
-        "utility_poles_xz": [],
+        "utility_poles_xz": [p["xz"] for p in survey_meta.get("detail_evidence",{}).get("poles",[])],
         "parked_cars": parked_cars,
         "tricycles": [],
         "brick_piles": [],
@@ -2001,6 +2163,8 @@ def _assemble_and_write_spec(
         ),
     }
 
+    if survey_meta:
+        spec["notes"] = f"按原图建立 {len(buildings)} 栋建筑，附加对齐机位 {mv_count} 个。未观测区域为推断。"
     spec_path = out_dir / "village_spec.json"
     spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
     render_diagnostic_overlays(out_dir, rgb_u8, bev, spec, cam_pose, da3["intrinsics"])
@@ -2037,6 +2201,14 @@ def reconstruct_from_photo(
     gpt_model: str = "gpt-image-2",
     gpt_quality: str = "high",
     force_multiview: bool = False,
+    save_depth: bool = False,
+    ignore_vehicle_cache: bool = False,
+    vehicle_observations: Path | None = None,
+    all_eligible_cars: bool = False,
+    focus_observations: bool = False,
+    refine_layout=None,
+    fit_reference=None,
+    fuse_capture=None,
 ) -> dict[str, Any]:
     """Run single-photo or multi-view AI-completed 3D reconstruction -> Blender 4.5 PBR -> audited GLB export."""
     t0 = time.monotonic()
@@ -2051,22 +2223,42 @@ def reconstruct_from_photo(
     detections = detect_semantics_gdino(rgb_u8)
 
     print("[Stage B] Fitting ground plane & calibrating metric camera pose...")
-    cam_pose = fit_ground_plane_and_camera(rgb_u8, da3["depth"], da3["intrinsics"], da3["conf"], detections)
+    if fit_reference is not None:
+        cam_pose = fit_reference(da3)
+    else:
+        cam_pose = fit_ground_plane_and_camera(rgb_u8, da3["depth"], da3["intrinsics"], da3["conf"], detections)
     print(
         f"  Calibration: pitch={cam_pose['pitch_deg']}deg, eye_w={np.round(cam_pose['eye_w'], 2).tolist()}, "
         f"scale={cam_pose['scale_factor']:.2f} (relief_raw={cam_pose['relief_p90_raw']:.4f}, fov={cam_pose['fov_y_deg']:.2f}deg)"
     )
 
     print("[Stage C] Rasterizing BEV nDSM & extracting road/buildings/trees...")
-    bev = rasterize_single_view_bev(cam_pose["pts_world"], cam_pose["pts_rgb"], cam_pose["pts_conf"], cam_pose["valid_mask_flat"])
-    cam_pose["pts_world"], da3["depth"] = level_photo_points(cam_pose, da3["depth"], bev)
-    bev = rasterize_single_view_bev(cam_pose["pts_world"], cam_pose["pts_rgb"], cam_pose["pts_conf"], cam_pose["valid_mask_flat"])
+    focus = observed_window(cam_pose["pts_world"], cam_pose["valid_mask_flat"]) if focus_observations else None
+    # Ground drift can exceed the usual floor cutoff in an oblique foreground.
+    # Allow a broader terrain estimate on a repair, then restore the same final bounds on Y.
+    if fuse_capture is not None:
+        bev = fuse_capture(cam_pose, da3, focus)
+    else:
+        bev = rasterize_single_view_bev(cam_pose["pts_world"], cam_pose["pts_rgb"], cam_pose["pts_conf"],
+                                        cam_pose["valid_mask_flat"], center_xz=focus,
+                                        floor_limit=-22. if focus_observations else -3.)
+        cam_pose["pts_world"], da3["depth"] = level_photo_points(
+            cam_pose, da3["depth"], bev, limit=.22 if focus_observations else .10)
+        bev = rasterize_single_view_bev(cam_pose["pts_world"], cam_pose["pts_rgb"], cam_pose["pts_conf"],
+                                        cam_pose["valid_mask_flat"], center_xz=focus)
     road_info = extract_road_centerline(bev, detections, cam_pose, da3["intrinsics"])
     # Supplemental detections are for objects only. Camera calibration must
     # stay independent of a workstation-specific detector or sample cache.
-    vehicles = cached_vehicle_boxes(rgb_u8)
+    vehicles = None if ignore_vehicle_cache else cached_vehicle_boxes(rgb_u8, vehicle_observations)
+    if vehicle_observations is not None and vehicles is None:
+        raise ValueError("Vehicle observations do not match the decoded input pixels and size")
     if vehicles is not None:
         detections["cars"] = vehicles
+        if vehicle_observations is not None:
+            import hashlib
+            key = hashlib.sha256(np.ascontiguousarray(rgb_u8)).hexdigest()
+            record = json.loads(vehicle_observations.read_text("utf-8"))["images"][key]
+            detections["observed_tree_boxes"] = record.get("trees", [])
     elif local_model := os.environ.get("SCENE_VEHICLE_MODEL"):
         extra = detect_semantics_gdino(rgb_u8, model_id=local_model, vehicles_only=True)
         detections["cars"] = extra["cars"] or detections["cars"]
@@ -2111,8 +2303,29 @@ def reconstruct_from_photo(
         cameras=[ref_cam],
         manifest=manifest,
         residential_storeys=residential_storeys,
+        all_eligible_cars=all_eligible_cars,
+        refine_layout=refine_layout,
     )
     print(f"  Pass-1 Spec ready -> {spec_path} ({pass1_stats})")
+
+    if save_depth:
+        np.save(out_dir / "reference_depth.npy", (da3["depth"] * cam_pose["scale_factor"]).astype(np.float32))
+        x0,x1,z0,z1 = bev["bounds_xz"]
+        coverage = source_coverage(cam_pose, da3["depth"], bev)
+        coverage["outside_cars"] = sum(not (x0 <= car["xz"][0] < x1 and z0 <= car["xz"][1] < z1)
+                                       for car in spec["parked_cars"])
+        coverage["frame"] = "observed" if focus_observations else "extent"
+        evidence = {
+            "source_coverage": coverage,
+            "observations": "matched" if vehicles is not None else "disabled" if ignore_vehicle_cache else "unmatched",
+            "vehicle_boxes": len(detections["cars"]),
+            "vehicle_filter": bev.get("vehicle_filter"),
+            "tree_filter": bev.get("tree_filter"),
+            "vehicle_method": "observations" if vehicles is not None else "detector" if detections["cars"] else "height_color",
+            "inferred_storeys_override": residential_storeys,
+            "stats": pass1_stats,
+        }
+        (out_dir / "input_evidence.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
 
     if skip_blender:
         return {"spec": str(spec_path), **pass1_stats, "elapsed_s": round(time.monotonic() - t0, 1)}
@@ -2144,6 +2357,8 @@ def reconstruct_from_photo(
     final_stats = dict(pass1_stats)
 
     if (multiview_provider or "none").lower() != "none":
+        from synthesize_multiview import synthesize_novel_views
+
         print(f"[MultiView] Synthesizing & aligning novel angles {list(multiview_angles)} via '{multiview_provider}'...")
         mv_res = synthesize_novel_views(
             spec_path=spec_path,
@@ -2190,6 +2405,7 @@ def reconstruct_from_photo(
                 manifest=manifest,
                 anchor_buildings=spec["buildings"],
                 residential_storeys=residential_storeys,
+                all_eligible_cars=all_eligible_cars,
             )
             bake_pass2 = _run_blender_build_and_bake("Pass2-")
             pass2_stats["photo_facade_faces"] = bake_pass2["photo_facade_faces"]
@@ -2244,6 +2460,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output", type=Path, default=None)
     p.add_argument("--pbr-cache", type=Path, default=ROOT / "artifacts/blender_village/pbr_cache")
     p.add_argument("--skip-blender", action="store_true")
+    p.add_argument("--save-depth", action="store_true", help="Keep metric depth and an evidence record for repeatable baking")
+    p.add_argument("--all-eligible-cars", action="store_true",
+                   help="Retain all detected cars that pass geometric constraints, beyond the preview budget")
+    p.add_argument("--focus-observations", action="store_true",
+                   help="Refit the terrain around the densest block of valid source observations")
+    sources = p.add_mutually_exclusive_group()
+    sources.add_argument("--ignore-vehicle-cache", action="store_true", help="Never use sample annotations")
+    sources.add_argument("--vehicle-observations", type=Path, help="Explicit JSON annotations matched by decoded image hash")
     p.add_argument("--residential-storeys", type=int, choices=(1, 2),
                    help="Optional observed number of floors for large pitched-roof homes")
     p.add_argument(
@@ -2281,4 +2505,9 @@ if __name__ == "__main__":
         gpt_model=args.gpt_model,
         gpt_quality=args.gpt_quality,
         force_multiview=args.force_multiview,
+        save_depth=args.save_depth,
+        ignore_vehicle_cache=args.ignore_vehicle_cache,
+        vehicle_observations=args.vehicle_observations,
+        all_eligible_cars=args.all_eligible_cars,
+        focus_observations=args.focus_observations,
     )

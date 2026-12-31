@@ -1,10 +1,11 @@
-"""Reconstruct metric BEV orthophoto, nDSM heightmap, and observed building footprints on RTX 5090 via Depth Anything 3."""
+"""Reconstruct metric orthophotos, normalized heights and observed footprints with Depth Anything 3."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import sys
 import types
 from pathlib import Path
@@ -190,7 +191,7 @@ def infer_dense_metric_pointcloud(
 
     da3_api.align_poses_umeyama = lambda pred_ext, in_ext, *a, **kw: (None, None, 1.0, pred_ext)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cuda" if os.getenv("PHOTO3D_CPU_ONLY")!="1" and torch.cuda.is_available() else "cpu"
     model = da3_api.DepthAnything3.from_pretrained(model_id).to(device)
 
     all_xyz: list[np.ndarray] = []

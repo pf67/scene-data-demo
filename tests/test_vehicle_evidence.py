@@ -52,6 +52,10 @@ class VehicleEvidenceTests(unittest.TestCase):
         cars = self._recover(limit=1)
         self.assertEqual(len(cars), 1)
         self.assertTrue(self.bev["vehicle_mask"][100, 150])
+        self.assertEqual(self.bev["vehicle_filter"], {
+            "candidates":4, "weak_or_invalid":1, "clipped_or_small":0, "scale_mismatch":0,
+            "car_conflict":1, "building_conflict":0, "limited":1, "placed":1, "masked":3,
+        })
 
     def test_mask_includes_projected_roof_and_hand_placed_footprint(self):
         vehicle = {"xz": [0., 0.], "yaw_rad": 0.}

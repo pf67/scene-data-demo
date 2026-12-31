@@ -226,7 +226,69 @@ def _apply_wall_weathering(comp: np.ndarray, u_m: np.ndarray, v_m: np.ndarray, v
     return out * (1.0 - dust_w) + dust_rgb * dust_w
 
 
-def _wall_gain(fallback, photo, confidence, interior):
+def consistent_shade(samples, fallback, photo, interior, evidence):
+    """Estimate a common shadow from two depth-tested cameras observing the same wall patch."""
+    if len(samples) < 2:
+        return photo
+    # Compare normalized colour as well as the absolute difference. A leaf,
+    # a dark window or a passing vehicle cannot serve as a white reference.
+    count = np.zeros(photo.shape[:2], np.uint8)
+    y = photo.mean(axis=2)
+    for name, colors, weight in samples:
+        brightness = colors.mean(axis=2)
+        consistent = ((weight>.16) & (brightness>34.) & (brightness<224.) &
+                      (np.abs(brightness-y)<18.) & (np.max(np.abs(colors-photo),axis=2)<22.) &
+                      (np.ptp(colors,axis=2)<55.) & (colors[:,:,1]*2-colors[:,:,0]-colors[:,:,2]<14.))
+        count += consistent.astype(np.uint8)
+    measured = (count>=2)&interior
+    if measured.sum() < max(60., .25*interior.sum()):
+        return photo
+    source = photo[measured]
+    gray = source.mean(axis=1)
+    ref = np.median(fallback[measured],axis=0)
+    pigment = np.median(source,axis=0)
+    shade = float(pigment.mean())
+    if (not 37. < shade < .79*float(ref.mean()) or
+            np.median(np.abs(gray-shade)) > max(12.,.18*shade) or
+            pigment[1]-pigment[0]>18. or pigment[2]-pigment[0] < -19.):
+        return photo
+    # Do not brighten occluded pixels, globally change the material or
+    # transfer high-frequency image detail. These samples still pass _wall_gain.
+    gain = min(2.45, .85*float(ref.mean())/shade)
+    corrected = photo.copy()
+    cool = pigment[2] > pigment[0]+5.
+    offset = .82*(pigment-shade) if cool else np.zeros(3)
+    corrected[measured] = np.clip((source-offset)*gain,0.,255.)
+    evidence["stereo_paint"] = dict(texels=int(measured.sum()), shade_gain=round(gain,4),
+                                   chromatic_offset=offset.round(2).tolist(),
+                                   cameras=[name for name,_,weight in samples if (weight[measured]>.16).any()])
+    return corrected
+
+
+def _lift_shaded_paint(fallback, photo, mask, evidence):
+    """Separate approximate irradiance from pigment on a low-chroma, depth-supported patch."""
+    if not evidence or evidence.get("distinct_probes", 0) < 36 or mask.sum() < 32:
+        return photo
+    samples = photo[mask]
+    y = samples.mean(axis=1)
+    median = np.median(samples, axis=0)
+    expected = np.median(fallback[mask], axis=0)
+    level = float(median.mean())
+    if (not 58. < level < 148. or np.ptp(median) > 24. or
+            np.median(np.abs(y-level)) > 17. or expected.mean() < level*1.20):
+        return photo
+    # A uniform shadow changes brightness much more than chromaticity.
+    difference = (median / level) - (expected / max(1., expected.mean()))
+    if np.max(np.abs(difference)) > .185:
+        return photo
+    scale = float(np.clip(.87 * expected.mean() / level, 1., 1.65))
+    if scale < 1.09:
+        return photo
+    evidence["shade_lift"] = round(scale, 4)
+    return np.clip(photo * scale, 0., 255.)
+
+
+def _wall_gain(fallback, photo, confidence, interior, evidence=None):
     """Extract a robust paint colour, never a silhouette of an opening or a vehicle."""
     if not interior.any():
         return None
@@ -234,10 +296,27 @@ def _wall_gain(fallback, photo, confidence, interior):
     # must not admit occluded pixels filled by the fallback PBR material.
     mask = cv2.erode(interior.astype(np.uint8), np.ones((5, 5), np.uint8),
                      borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    eligible = mask & (confidence >= .28) & (photo.mean(axis=2) > 55.) & (np.ptp(photo, axis=2) <= 28.)
+    if evidence and not evidence.get("stereo_paint") and evidence.get("distinct_probes") and eligible.sum() >= .22 * interior.sum():
+        photo = _lift_shaded_paint(fallback, photo, eligible, evidence)
     luma = photo.mean(axis=2)
     green = 2 * photo[..., 1] - photo[..., 0] - photo[..., 2]
     slate = (photo[..., 2] - photo[..., 0] > 6) & (luma < 135.)
-    good = mask & (confidence >= .28) & (luma >= 64) & (luma <= 238) & (green <= 12.) & ~slate
+    if evidence is not None:
+        # Painted, cool shaded elevations can look like slate. Limit the
+        # exception to low-chroma materials backed by local depth samples.
+        if evidence.get("local_probes"):
+            slate &= np.ptp(photo,axis=2)>28.
+        support = mask & (confidence>=.28)
+        light = support & (luma>=64) & (luma<=238)
+        good = light & (green<=12.) & ~slate
+        evidence["reason"]="swatch_distance"
+        for label, passed in (("depth_or_occlusion",support),("brightness",light),("chroma",good)):
+            if passed.sum()<max(12.,.22*interior.sum()):
+                evidence["reason"]=label
+                break
+    else:
+        good = mask & (confidence >= .28) & (luma >= 64) & (luma <= 238) & (green <= 12.) & ~slate
     good &= np.abs(photo - fallback).mean(axis=2) < 58.
     if good.sum() < max(12., .22 * interior.sum()):
         return None
@@ -245,12 +324,138 @@ def _wall_gain(fallback, photo, confidence, interior):
     median = np.median(pixels, axis=0)
     core = np.max(np.abs(pixels - median), axis=1) <= 24.
     if core.sum() < max(12., .52 * len(pixels)):
+        if evidence is not None:
+            evidence["reason"]="colour_spread"
         return None
+    if evidence is not None:
+        measured=good.copy()
+        measured[good]=core
+        evidence["_paint_mask"]=measured
     paint = np.median(pixels[core], axis=0)
     reference = np.maximum(np.median(fallback[good][core], axis=0), 20.)
     # Attenuate lighting differences while retaining warmer or cooler paint.
     ratio = np.clip(paint / reference, .74, 1.26)
     return 1. + .48 * (ratio - 1.)
+
+
+def paired_paint(samples, fallback, best, interior, evidence, pixels):
+    """Find a contiguous paint patch that survives rectification in at least two real cameras."""
+    if (len({name for name, _, _ in samples}) < 2 or not interior.any() or
+            not evidence.get("material", "").startswith("plaster_")):
+        return None
+    # Estimate the dominant *observed* coating. Blank silhouettes or a single
+    # colourful reflection cannot provide a wall colour for the rest of a chart.
+    agree = []
+    for name, colors, weight in samples:
+        ok = ((weight >= .17) & (np.max(np.abs(colors-best),axis=2) < 22.) &
+              (np.max(colors,axis=2) < 252.) & (np.min(colors,axis=2) > 32.))
+        agree.append((name,ok))
+    support = (np.sum([ok for _,ok in agree],axis=0)>=2) & interior
+    luma = best.mean(axis=2)
+    red, green, blue = best.transpose(2,0,1)
+    span = np.ptp(best,axis=2)
+    warm = (luma>185.) & (span<28.)
+    cool = ((luma>=56.) & (luma<145.) & (blue>green) & (green>=red) &
+            (green-red<.67*span))
+    for name, allowed in (("sunlit",warm),("shade",cool)):
+        candidate = support & allowed
+        if candidate.sum() < max(80.,.25*interior.sum()):
+            continue
+        hist = np.bincount(np.rint(luma[candidate]).astype(int),minlength=256)
+        density = np.convolve(hist,np.ones(37),mode="same")
+        maxima = np.flatnonzero(density == density.max())
+        # A uniform colour gives a flat maximum. Pick its centre, and never
+        # blend two separate peaks even when they have the same population.
+        plateau = np.split(maxima,np.flatnonzero(np.diff(maxima) > 1)+1)[0]
+        peak = int(plateau[len(plateau)//2])
+        cluster = candidate & (np.abs(luma-peak)<=18.)
+        if not cluster.any():
+            continue
+        pigment = np.median(best[cluster],axis=0)
+        level = float(pigment.mean())
+        if name=="shade" and (np.ptp(pigment)>55. or np.ptp(pigment)>.63*level):
+            continue
+        # Illumination changes the magnitude primarily. Constrain its colour
+        # across the connected support rather than gating each channel twice.
+        chroma = best - luma[:,:,None]
+        cluster = candidate & (np.abs(luma-level)<25.) & (np.max(np.abs(chroma-(pigment-level)),axis=2)<14.)
+        clean = cv2.morphologyEx(cluster.astype(np.uint8),cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
+        _, _, properties, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+        if len(properties) < 2:
+            continue
+        largest = properties[1:,4].argmax()+1
+        if (properties[largest,4] < .09*interior.sum() or
+                properties[largest,2] < .28*clean.shape[1] or properties[largest,3] < .24*clean.shape[0]):
+            continue
+        keep = clean > 0
+        if keep.sum() < max(80.,.22*interior.sum()):
+            continue
+        # A partial exposure correction preserves pigment differences. Never
+        # transfer image detail or change the thresholds of the final paint test.
+        anchor = float(np.median(fallback[keep],axis=0).mean())
+        offset = np.zeros(3)
+        if name=="shade":
+            offset = .83*(pigment-level)
+            scale = float(np.clip(.88*anchor/level,1.,2.35))
+        else:
+            scale = float(np.clip((anchor/level)**.55,.80,1.))
+        paint = best.copy()
+        paint[keep] = np.clip((best[keep]-offset)*scale,0.,255.)
+        audit = {}
+        gain = _wall_gain(fallback,paint,keep.astype(np.float32),interior,audit)
+        if gain is None:
+            continue
+        accepted = audit["_paint_mask"]
+        witnesses = {}
+        for label, ok in agree:
+            mask = ok & accepted
+            if mask.sum() < .15*accepted.sum() or label not in pixels:
+                continue
+            u, v = pixels[label]
+            xy = np.column_stack([u[mask],v[mask]]).round().astype(int)
+            distinct = len(np.unique(xy,axis=0))
+            if distinct >= 36:
+                witnesses[label] = dict(distinct=distinct, samples=int(len(xy)),
+                    bounds_px=np.percentile(xy,[5.,95.],axis=0).round(1).ravel().tolist())
+        if len(witnesses) < 2:
+            continue
+        evidence["_paint_mask"] = accepted
+        evidence["paired_finish"] = dict(kind=name, observed_rgb=pigment.astype(float).round(2).tolist(),
+            gain=round(scale,4), chromatic_offset=offset.astype(float).round(2).tolist(), witnesses=witnesses,
+            accepted_pixels=int(audit["_paint_mask"].sum()), initial_reason=evidence.get("reason"))
+        return gain
+    return None
+
+
+def field_gain(fallback,interior,observation,evidence):
+    """Recover diffuse colour from the two-view wall, without baking the doors into it."""
+    if not observation or evidence is None or not interior.any():
+        return None
+    row=observation
+    if (row["method"] not in ("two_view_pigment","view_consensus") or
+            row["full_fraction"]<.065 or row["field_fraction"]<.22 or
+            row["support_cells"]<160 or row["gap_m"]<.55 or
+            len({w["camera"] for w in row["witnesses"] if w["distinct"]>=100})<2):
+        return None
+    rgb=np.asarray(row["median_rgb"],float)
+    material=np.maximum(20.,np.median(fallback[interior],axis=0))
+    level=rgb.mean()
+    if row["kind"]=="shade":
+        # Partial removal of blue skylight preserves the measured warm/cool bias.
+        pigment=rgb-.77*(rgb-level)
+        gain=np.clip(.91*material.mean()/level,1.,2.35)
+    elif row["kind"]=="sunlit":
+        pigment=rgb
+        gain=np.clip((material.mean()/level)**.55,.80,1.)
+    else:
+        return None
+    paint=pigment*gain
+    if not np.isfinite(paint).all() or np.abs(paint-material).mean()>=58.:
+        return None
+    ratio=1.+.48*(np.clip(paint/material,.74,1.26)-1.)
+    evidence["registered_paint"]=row
+    evidence["field_gain_rgb"]=ratio.round(6).tolist()
+    return ratio
 
 
 def composite_novel_facade(
@@ -268,18 +473,27 @@ def composite_novel_facade(
     *,
     palette: dict | None = None,
     material_key: tuple | None = None,
+    evidence: dict | None = None,
+    paired=None,
+    field_paint=None,
 ) -> tuple[np.ndarray, bool]:
     """Transfer only clean wall pigment. Three-dimensional openings supply the detail."""
     gain = None
     if obs_alpha.any():
         support = interior & (face_mask > 0) & (tg > .05) & (tg < .95)
-        gain = _wall_gain(fallback_alb, obs_rgb, obs_alpha, support)
+        gain = _wall_gain(fallback_alb, obs_rgb, obs_alpha, support, evidence)
+        if gain is None and paired is not None and evidence is not None:
+            samples, best, pixels = paired
+            gain = paired_paint(samples, fallback_alb, best, support, evidence, pixels)
+    if gain is None and field_paint:
+        gain=field_gain(fallback_alb,interior,field_paint,evidence)
     measured = gain is not None
     if palette is not None and material_key is not None:
         # Trusted source faces are processed before registered synthetic views.
         if measured:
             palette.setdefault(material_key, gain)
-        gain = palette.get(material_key)
+        if not measured or evidence is None:
+            gain = palette.get(material_key)
     colour = fallback_alb if gain is None else fallback_alb * gain
     comp = _apply_wall_weathering(colour, u_m, v_m, v_len_m, seed=seed)
     return comp * (.60 + .40 * ao_up[..., None]), measured
@@ -304,6 +518,10 @@ def bake_atlases(
     num_atlases = int(uv_map["atlases"])
     faces = uv_map["faces"]
     cameras = spec["cameras"]
+    trace = None
+    if spec.get("photo3d_version",0)>=7:
+        from surface_evidence import SurfaceEvidence
+        trace = SurfaceEvidence(spec, out_dir)
 
     cam_images: list[np.ndarray] = []
     cam_r: list[np.ndarray] = []
@@ -371,6 +589,13 @@ def bake_atlases(
     shared_wall_faces = 0
     palette = {}
     filtered = {}
+    layered={b["id"]:b["roof_material_fit"] for b in spec.get("buildings",[]) if b.get("roof_material_fit")}
+    detail=spec.get("detail_evidence",{})
+    layered.update(detail.get("roof_transfers",{}))
+    daylight={(item["building"],item["edge"]):item
+              for item in (detail.get("paired_daylight") or {}).get("assignments",[])}
+    fields={(b["id"],i):w["field_paint"] for b in spec.get("buildings",[])
+            for i,w in enumerate(b.get("walls",[])) if w.get("field_paint")}
     wall_min_cos = float(uv_map.get("photo_facade_min_cos", spec.get("photo_facade_min_cos", 0.40)))
     ref_dist_scale = float(uv_map.get("photo_facade_ref_dist", spec.get("photo_facade_ref_dist", 58.0)))
     max_dist_clip = max(220.0, ref_dist_scale * 4.0)
@@ -420,11 +645,20 @@ def bake_atlases(
         v_m = (tg * v_len_m).astype(np.float32)
         bid = str(face["building_id"])
         seed = zlib.crc32(f"{bid}:{face['role']}:{rx0}:{ry0}".encode())
-        sw_alb, sw_nrm, sw_rgh = surface_material(sw_set, sw_name, u_m, v_m, u_len_m, v_len_m, seed, filtered)
+        courses=layered.get(bid) if face["role"]=="roof" and sw_name=="slate_roof" else None
+        if courses:
+            from layered_roof import synthesize
+            sw_alb,sw_nrm,sw_rgh=synthesize(courses,u_len_m,v_len_m,u_m.shape,seed)
+        else:
+            sw_alb, sw_nrm, sw_rgh = surface_material(sw_set, sw_name, u_m, v_m, u_len_m, v_len_m, seed, filtered)
 
         is_roof = face["role"] == "roof"
         is_core_face = bool(face.get("is_core", True))
         bake_mode = face.get("bake_mode", "pbr_procedural")
+        evidence = trace.begin(fi,face) if trace else None
+        if trace:
+            evidence["local_probes"]=face.get("finish_source")=="local_samples"
+            winner=np.full((rh,rw),-1,dtype=np.int16)
 
         obs_tint = np.asarray(face["observed_rgb"], dtype=np.float32)
         sw_mean = np.maximum(sw_alb.mean(axis=(0, 1)), 1.0)
@@ -443,6 +677,14 @@ def bake_atlases(
         b_warm = (((b_seed * 43) % 7) - 3) * 0.010
         b_shift = np.array([b_tone * (1.0 + b_warm), b_tone, b_tone * (1.0 - b_warm)], dtype=np.float32)
         fallback_alb = np.clip(sw_alb * ((1.0 - tint_gain) + tint_gain * tint_ratio) * b_shift, 16.0, 244.0)
+        if courses:
+            # Both slopes use the same diffuse material. Their lighting must
+            # come from the scene, even when photographs saw only one side.
+            fallback_alb=sw_alb
+            if evidence is not None:
+                evidence["course_pitch_m"]=courses["pitch_m"]
+                if courses.get("inferred"):
+                    evidence["borrowed_courses"]=courses["donor"]
 
         ao_up = cv2.resize(ao_all[fi], (rw, rh), interpolation=cv2.INTER_LINEAR)
 
@@ -456,10 +698,13 @@ def bake_atlases(
         best_score = np.zeros((rh, rw), dtype=np.float32)
         best_rgb = fallback_alb.copy()
         samples_cache: list[tuple[np.ndarray, np.ndarray]] = []
+        stereo_samples = []
+        stereo_pixels = {}
 
         if should_sample_cams:
             for ci, probe_idx in enumerate(camera_indices):
-                if bake_mode in ("photo_facade", "photo_roof") and not cam_is_ref[ci]:
+                if (bake_mode in ("photo_facade", "photo_roof") and not cam_is_ref[ci]
+                        and not cameras[probe_idx].get("survey_view")):
                     continue
                 if bake_mode == "novel_facade" and not cam_allow_facade[ci]:
                     continue
@@ -507,9 +752,26 @@ def bake_atlases(
                     actual = cv2.remap(reference_depth_m, ui, vi, cv2.INTER_LINEAR)
                     residual = np.abs(actual - zi)
                     confidence = np.clip((1.55 - residual) / 1.05, 0., 1.)
-                    score_i *= np.where(np.isfinite(actual) & (actual > 0), confidence, 0.)
+                    if trace:
+                        score_i *= trace.depth_weight(evidence,actual,zi,ui,vi,valid_i,sample_i,interior)
+                    else:
+                        score_i *= np.where(np.isfinite(actual) & (actual > 0), confidence, 0.)
 
+                if trace and cameras[probe_idx].get("survey_view"):
+                    score_i *= trace.supplemental_weight(cameras[probe_idx], ui, vi, zi, is_roof)
+                if trace and not is_roof and spec.get("metric_capture"):
+                    camera = cameras[probe_idx]
+                    if camera["cam_key"]=="ref" or (camera.get("provenance")=="photo" and camera["cam_key"] in trace.depth):
+                        stereo_samples.append((camera["cam_key"],sample_i,score_i))
+                        stereo_pixels[camera["cam_key"]] = (ui, vi)
                 better = score_i > best_score
+                if trace:
+                    winner[better]=probe_idx
+                    seen = valid_i & interior
+                    region = ([round(float(ui[seen].min()),1),round(float(vi[seen].min()),1),
+                               round(float(ui[seen].max()),1),round(float(vi[seen].max()),1)] if seen.any() else None)
+                    evidence["samples"].append(dict(camera=cameras[probe_idx]["cam_key"],
+                        visible=int(seen.sum()), usable=int(((score_i>.05)&interior).sum()),bounds_px=region))
                 best_score[better] = score_i[better]
                 best_rgb[better] = sample_i[better]
                 samples_cache.append((sample_i, score_i))
@@ -532,7 +794,10 @@ def bake_atlases(
 
         if is_roof:
             roof_albedo = fallback_alb
-            if samples_cache:
+            if courses:
+                # Direct colours and shadow detail must not leak into this pattern.
+                obs_alpha=np.zeros_like(obs_alpha)
+            elif samples_cache:
                 roof_albedo, obs_alpha = composite_photo_roof(
                     fallback_alb, obs_rgb, obs_alpha, interior, obs_tint,
                 )
@@ -556,9 +821,13 @@ def bake_atlases(
                 rgh_out = np.clip(sw_rgh * (1.0 - 0.24 * damp_band) + 164.0 * (0.24 * damp_band) + 8.0 * dry_center, 138.0, 244.0)
         else:
             key = bid, sw_name
+            if trace and len(stereo_samples)>=2:
+                obs_rgb = consistent_shade(stereo_samples, fallback_alb, obs_rgb, interior, evidence)
             comp, measured = composite_novel_facade(
                 fallback_alb, obs_rgb, obs_alpha, face_mask, interior, tg, ao_up, u_m, v_m, v_len_m, seed,
-                palette=palette, material_key=key,
+                palette=palette, material_key=key, evidence=evidence,
+                paired=(stereo_samples,best_rgb,stereo_pixels) if len(stereo_samples)>=2 else None,
+                field_paint=fields.get((bid,face.get("edge_index"))) if face.get("wall_role")=="facade" else None,
             )
             if measured:
                 photo_facade_faces += 1
@@ -566,6 +835,22 @@ def bake_atlases(
                 obs_alpha.fill(0.)
                 shared_wall_faces += int(key in palette)
 
+        finish=daylight.get((bid,face.get("edge_index"))) if face.get("wall_role")=="facade" else None
+        if finish and interior.any():
+            # Preserve the measured low-frequency pigment and PBR grain while
+            # avoiding a second layer of the original skylight or exposure.
+            target=np.array(finish["target_rgb"],np.float32)
+            surface=np.maximum(np.median(comp[interior],axis=0),24.)
+            strength=.92 if finish["source"]=="measured" else .65
+            lift=np.clip((target/surface)**strength,.80,1.60)
+            comp=comp*lift
+            if evidence is not None:
+                evidence["reflectance"]=dict(finish,gain=lift.astype(float).round(5).tolist())
+        if trace:
+            trace.finish(evidence,interior,obs_alpha,
+                         bool(obs_alpha[interior].mean()>.05) if is_roof else measured,
+                         not is_roof and (key in palette or bool(finish and finish["source"]=="same_building")),
+                         winner,cameras)
         comp_u8 = np.clip(comp, 0.0, 255.0).astype(np.uint8)
         nrm_u8 = np.clip(sw_nrm, 0, 255).astype(np.uint8)
         rgh_u8 = np.clip(rgh_out, 42, 248).astype(np.uint8)
@@ -599,6 +884,8 @@ def bake_atlases(
         alb_q = 88 if is_core_atlas else 85
         nrm_sz, nrm_q = (1536, 85) if is_core_atlas else (1024, 84)
         rgh_sz = 768 if is_core_atlas else 512
+        if any(f["atlas_idx"]==i and f["building_id"] in layered for f in faces):
+            alb_q,nrm_sz,nrm_q,rgh_sz=94,atlas_size,92,1280
 
         Image.fromarray(albedos[i]).save(ap, format="JPEG", quality=alb_q)
         nrm_resized = cv2.resize(normals[i], (nrm_sz, nrm_sz), interpolation=cv2.INTER_AREA)
@@ -619,6 +906,7 @@ def bake_atlases(
 
     summary = {
         "atlases": atlas_paths,
+        **({"surfaces": trace.save()} if trace else {}),
         "faces_baked": total_faces,
         "photo_facade_faces": photo_facade_faces,
         "photo_roof_faces": photo_roof_faces,

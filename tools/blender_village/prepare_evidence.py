@@ -37,7 +37,6 @@ from layout_solver import (  # noqa: E402
     regularize_footprint_to_grid,
     solve_building_layout,
 )
-from minimax_h3_orbit import clean_watermark  # noqa: E402
 
 
 # Targeted visual overrides verified directly against village_road_near.png & clip1/clip3 overlays
@@ -773,6 +772,8 @@ def prepare_evidence(
 
     layout = json.loads((ROOT / "assets/village_studio/layout.json").read_text(encoding="utf-8"))
     ref_src = ROOT / "assets/scene_sources/village_road_near.png"
+    from minimax_h3_orbit import clean_watermark
+
     with Image.open(ref_src) as im:
         ref_clean_img = clean_watermark(im.convert("RGB"), box=(0.85, 0.87, 1.0, 1.0))
     ref_clean_path = out_dir / "ref_clean.png"

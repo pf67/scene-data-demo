@@ -24,6 +24,11 @@ def house(style="gable_slate_tile", role="facade"):
 
 
 class FacadeTests(unittest.TestCase):
+    def test_high_eave_does_not_add_an_unrequested_floor(self):
+        for count, height in ((1,4.9),(2,8.4),(3,9.)):
+            wall = wall_openings({**house(), "stories":count}, 0, 22., height)
+            self.assertEqual(len({o.bottom for o in wall if o.kind=="window"}), count)
+
     def test_terraces_and_service_facades(self):
         b = house()
         self.assertEqual(entrance_edge(b), 0)

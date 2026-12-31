@@ -1,4 +1,4 @@
-"""Run automated mesh/assembly audit gate + 8-angle EEVEE Next visual QC comparison suite."""
+"""Audit assembly and render calibrated comparisons with an explicit backend."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ except ImportError:
     cv2 = None  # type: ignore
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tools/blender_bridge")]
+sys.path[:0] = [str(Path(__file__).resolve().parent),str(ROOT / "tools/blender_bridge")]
 
 from bridge_client import BridgeClient, run_blender_script  # noqa: E402
 
@@ -32,11 +32,58 @@ QC_VIEWS: list[tuple[str, dict[str, Any]]] = [
 ]
 
 
+def facade_camera(spec):
+    """Use a real open setback when the layout solver's nominal road axis is outside the site."""
+    houses = spec.get("buildings", [])
+    plans = [np.array(b["footprint_xz"],float) for b in houses]
+    if not plans:
+        return None
+    centers = np.array([p.mean(0) for p in plans])
+    target = np.asarray(spec["camera"]["target"])[::2]
+    trees = [p["xz"] for p in spec.get("trees",[])]
+    props = np.array(trees+[q["xz"] for q in spec.get("parked_cars",[])],float).reshape(-1,2)
+    first = np.vstack(plans)
+    delta = np.vstack([np.roll(p,-1,axis=0) for p in plans])-first
+    choices = []
+    for j in np.argsort(np.linalg.norm(centers-target,axis=1))[:15]:
+        b, p = houses[j], plans[j]
+        for i, wall in enumerate(b.get("walls",[])):
+            if wall.get("role")=="party_wall" or wall.get("neighbor_gap_m",0.)<4.:
+                continue
+            a, d = p[i], p[(i+1)%len(p)]
+            mid = (a+d)*.5
+            normal = np.asarray(wall["outward_xz"])
+            along = (d-a)/np.linalg.norm(d-a)
+            for back in (10.,16.,22.):
+                for offset in (-.52,.52):
+                    eye = mid+back*(normal+offset*along)
+                    v = eye-mid
+                    # Reject a segment that crosses another building or a tree trunk.
+                    den = v[0]*delta[:,1]-v[1]*delta[:,0]
+                    den = np.where(abs(den)<1.e-7,np.nan,den)
+                    diff = first-mid
+                    t = (diff[:,0]*delta[:,1]-diff[:,1]*delta[:,0])/den
+                    u = (diff[:,0]*v[1]-diff[:,1]*v[0])/den
+                    if np.any((t>.001)&(t<1.06)&(u>=0)&(u<=1)):
+                        continue
+                    projections = np.clip(((props-mid)@v)/(v@v),0.,1.)
+                    if np.any(np.linalg.norm(props-(mid+projections[:,None]*v),axis=1)<1.65):
+                        continue
+                    score = min(19.,np.linalg.norm(d-a))-.30*np.linalg.norm(mid-target)-abs(back-16.)
+                    choices.append((score,eye,mid,b["height_m"]))
+    if not choices:
+        return None
+    _,eye,mid,height = max(choices,key=lambda q:q[0])
+    return dict(eye=[round(float(eye[0]),3), 2.25, round(float(eye[1]),3)],
+                target=[round(float(mid[0]),3),round(float(height*.46),3),round(float(mid[1]),3)],
+                fov=45.,res=[1200,800])
+
+
 def compute_adaptive_qc_views(spec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """Generate adaptive multi-angle QC viewpoints centered on any reconstructed scene's bounds."""
     img_w, img_h = spec.get("imageSize", [1536, 1024])
-    ref_w = 1152
-    ref_h = max(512, int(round(ref_w * float(img_h) / max(float(img_w), 1.0))))
+    ref_w = min(1152, max(16, round(1536 * img_w / img_h)))
+    ref_h = max(16, round(ref_w * img_h / img_w))
 
     fps = [np.asarray(b["footprint_xz"], dtype=np.float64) for b in spec.get("buildings", []) if b.get("footprint_xz")]
     if fps:
@@ -94,6 +141,8 @@ def compute_adaptive_qc_views(spec: dict[str, Any]) -> list[tuple[str, dict[str,
             "res": [1200, 800],
         }
 
+    if spec.get("photo3d_version",0)>=7 and spec.get("calibration",{}).get("road_detected") is False:
+        street_cfg = facade_camera(spec) or street_cfg
     return [
         ("01_ref_raw.png", {"camera": "CAM_ref", "res": [ref_w, ref_h]}),
         ("04_orbit_right30.png", {"eye": _orbit_eye(35.0, radius * 1.25, eye_y), "target": [round(cx, 2), 3.0, round(cz, 2)], "fov": 46.0, "res": [1200, 800]}),
@@ -128,8 +177,12 @@ def render_qc_in_blender(spec_path: Path, qc_dir: Path) -> None:
         raise SystemExit(f"Audit gate failed ({audit['verdict']}): {audit['failures'][:5]}")
 
     scene = bpy.context.scene
-    scene.render.engine = "BLENDER_EEVEE_NEXT"
-    scene.eevee.taa_render_samples = 24
+    from render_policy import cpu_only,configure_cpu,still
+    if cpu_only():
+        configure_cpu(scene,6)
+    else:
+        scene.render.engine = "BLENDER_EEVEE_NEXT"
+        scene.eevee.taa_render_samples = 24
     scene.render.image_settings.file_format = "PNG"
 
     # Collect available clip1 and clip3 mid cameras created by build_village
@@ -142,6 +195,11 @@ def render_qc_in_blender(spec_path: Path, qc_dir: Path) -> None:
     if clip3_cam:
         cam_jobs.append(("03_clip3_raw.png", {"camera": clip3_cam, "res": [1280, 720]}))
     ref_res = base_views[0][1]["res"]
+    for c in spec["cameras"]:
+        if c.get("survey_view"):
+            scale = 1152 / max(c["width"], c["height"])
+            cam_jobs.append((f"{c['cam_key']}_raw.png", {
+                "camera": f"CAM_{c['cam_key']}", "res": [round(scale*c["width"]), round(scale*c["height"])]}))
     for cam_obj in sorted((o for o in scene.objects if o.type == "CAMERA" and o.name.startswith("CAM_novel_")), key=lambda x: x.name):
         key = cam_obj.name.removeprefix("CAM_")
         cam_jobs.append((f"{key}_raw.png", {"camera": cam_obj.name, "res": ref_res}))
@@ -155,6 +213,8 @@ def render_qc_in_blender(spec_path: Path, qc_dir: Path) -> None:
     scene.collection.objects.link(temp_cam)
 
     rendered_meta = {}
+    render_devices = {}
+    calibration = {}
     for filename, cfg in cam_jobs:
         rw, rh = cfg["res"]
         scene.render.resolution_x = int(rw)
@@ -163,13 +223,25 @@ def render_qc_in_blender(spec_path: Path, qc_dir: Path) -> None:
         if "camera" in cfg:
             cam_obj = bpy.data.objects[cfg["camera"]]
             scene.camera = cam_obj
-            # Preserve square aspect on clip cameras; apply exact pixel aspect only if ref
-            if cfg["camera"] == "CAM_ref":
-                ref_c = next(c for c in spec["cameras"] if c["source_clip"] == "ref")
-                scene.render.pixel_aspect_x = ref_c["blender_intrinsics"]["pixel_aspect_x"]
+            lens = next((c for c in spec["cameras"] if
+                         ("CAM_ref" if c["source_clip"] == "ref" else "CAM_" + c["cam_key"]) == cfg["camera"]), None)
+            if lens:
+                ratio = lens["fy"] / lens["fx"]
+                scene.render.pixel_aspect_x = max(1., ratio)
+                scene.render.pixel_aspect_y = max(1., 1. / ratio)
+                bpy.context.view_layer.update()
+                w, h = lens["width"], lens["height"]
+                matrix = cam_obj.calc_matrix_camera(
+                    bpy.context.evaluated_depsgraph_get(), x=w, y=h,
+                    scale_x=scene.render.pixel_aspect_x, scale_y=scene.render.pixel_aspect_y)
+                effective = [matrix[0][0]*w/2, matrix[1][1]*h/2,
+                             (1.-matrix[0][2])*w/2, (1.+matrix[1][2])*h/2]
+                target = [lens[k] for k in ("fx", "fy", "cx", "cy")]
+                calibration[filename] = dict(target=target, effective=effective,
+                    max_error_px=max(abs(a-b) for a,b in zip(target, effective)))
             else:
                 scene.render.pixel_aspect_x = 1.0
-            scene.render.pixel_aspect_y = 1.0
+                scene.render.pixel_aspect_y = 1.0
         else:
             eye_b = Vector(world_to_blender(cfg["eye"]))
             tgt_b = Vector(world_to_blender(cfg["target"]))
@@ -182,12 +254,15 @@ def render_qc_in_blender(spec_path: Path, qc_dir: Path) -> None:
 
         out_file = qc_dir / filename
         scene.render.filepath = str(out_file)
-        bpy.ops.render.render(write_still=True)
+        render_devices[filename]=still(scene,"quality_check")
         rendered_meta[filename] = cfg.get("camera", "custom")
 
     bpy.data.objects.remove(temp_cam, do_unlink=True)
     bpy.data.cameras.remove(temp_cam_data, do_unlink=True)
     (qc_dir / "rendered_meta.json").write_text(json.dumps(rendered_meta, indent=2), encoding="utf-8")
+    if cpu_only():
+        (qc_dir/"renderer.json").write_text(json.dumps(render_devices,indent=2),encoding="utf-8")
+    (qc_dir / "camera_check.json").write_text(json.dumps(calibration, indent=2), encoding="utf-8")
     print("QC_BLENDER_RENDER_OK", len(rendered_meta))
 
 
@@ -225,6 +300,7 @@ def run_visual_qc(spec_path: Path, blend_path: Path, qc_dir: Path) -> dict[str, 
         Path(__file__).resolve(),
         ["--blender-render", "--spec", str(spec_path), "--qc-dir", str(qc_dir)],
         blend_path=blend_path,
+        timeout_sec=7200,
     )
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     meta = json.loads((qc_dir / "rendered_meta.json").read_text(encoding="utf-8"))
@@ -253,7 +329,7 @@ def run_visual_qc(spec_path: Path, blend_path: Path, qc_dir: Path) -> dict[str, 
             )
 
     for raw_name, cam_name in meta.items():
-        if not raw_name.startswith("novel_") or not raw_name.endswith("_raw.png"):
+        if not raw_name.startswith(("novel_", "survey_")) or not raw_name.endswith("_raw.png"):
             continue
         cam_key = str(cam_name).removeprefix("CAM_")
         cam_spec = next((c for c in spec["cameras"] if c["cam_key"] == cam_key), None)
@@ -264,7 +340,7 @@ def run_visual_qc(spec_path: Path, blend_path: Path, qc_dir: Path) -> dict[str, 
                 Path(cam_spec["image_path"]),
                 qc_dir / cmp_name,
                 f"Blender ({cam_key})",
-                f"Synthesized ({cam_key})",
+                f"Photo ({cam_key})" if cam_spec.get("survey_view") else f"Synthesized ({cam_key})",
             )
 
     (qc_dir / "qc_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
