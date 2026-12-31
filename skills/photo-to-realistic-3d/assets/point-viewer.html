@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>实拍测量点 · Photo3D</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10191e;color:#e1edf0;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1470px;width:94%;margin:22px auto 44px}header,nav,footer{display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+h1{margin:0;font-size:clamp(23px,3vw,34px);font-weight:630}p{margin:6px 0;color:#aec2c9}small{font-size:12px;letter-spacing:.12em;color:#88d8c8}
+a{color:#a4ebd7}nav{justify-content:start;margin:16px 0}button,select{color:inherit;font:inherit;border:1px solid #43616c;background:#21333b;border-radius:6px;padding:7px 13px;cursor:pointer}
+button:hover,button:focus-visible,select:focus-visible{border-color:#a4ebd7}input{accent-color:#8bdac8;max-width:128px;vertical-align:middle}
+section{display:grid;grid-template-columns:minmax(0,1fr) 288px;gap:16px;margin-bottom:16px}
+canvas{display:block;width:100%;height:100%;border-radius:8px;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}figure{position:relative;aspect-ratio:4/3;margin:0;background:#081015;border:1px solid #243942;border-radius:8px;overflow:hidden;align-self:start}
+aside{padding:18px;background:#192932;border-radius:8px}strong{font-size:27px;display:block;letter-spacing:-.02em;font-weight:520;font-variant-numeric:tabular-nums}
+#note{margin:17px 0 0;border-top:1px solid #38505c;padding-top:13px}#view{position:absolute;top:12px;left:12px;background:#102026e6;color:#b8e8dc;padding:4px 10px;border-radius:5px;pointer-events:none}
+footer{color:#9aaeb6;font-size:13px;overflow-wrap:anywhere}aside small{letter-spacing:.04em}
+@media(max-width:900px){section{grid-template-columns:1fr}aside{display:grid;grid-template-columns:1fr 1fr;gap:6px}#note{grid-column:1/-1}}
+</style></head>
+<body><main>
+<header><div><small>PHOTO 3D 　/　 STEREO</small><h1>从照片交会出的三维点</h1></div>
+<div><a href="measured.ply">下载 Blender 点云</a>　<a href="measurement.json">测量记录</a></div></header>
+<p>选择照片机位，或者拖动观察侧面和背面。用滚轮缩放。画面中的缺口保留了没测到的位置。</p>
+<nav><select id="camera" aria-label="照片机位"></select><button id="prev">上一张</button><button id="next">下一张</button><button id="reset">恢复机位</button>
+<label>显示点径 <input type="range" min=".5" max="6" value="2" step=".25" id="size"></label></nav>
+<section><figure id="box"><canvas id="canvas" width="1280" height="960" aria-label="可以拖动的实测点云"></canvas><div id="view"></div></figure>
+<aside><div><small>三维采样点</small><strong id="total"></strong></div><div><small>建模照片配对</small><strong id="pairs"></strong></div>
+<div><small>未参与测距的验收照片</small><strong id="reserved"></strong></div>
+<div><small>选中机位的像素命中率</small><strong id="hits"></strong></div>
+<div id="note"><p>颜色来自建模照片。验收机位只提供查看方向，不提供模型点或颜色。</p><p id="scale"></p>
+<p>点径只影响显示大小。空洞、漂浮点和树枝噪声可帮助定位漏拍或匹配错误。</p></div></aside></section>
+<footer><span id="credit"></span><span>离线显示 · 不请求外部资源</span></footer></main>
+<script type="application/json" id="data">@CAPTURE@</script>
+<script type="application/octet-stream" id="points">@POINTS@</script>
+<script>
+"use strict";
+const el=id=>document.getElementById(id), job=JSON.parse(el("data").textContent),menu=el("camera");
+el("total").textContent=job.points.toLocaleString("zh-CN");el("pairs").textContent=job.pairs.length;
+el("reserved").textContent=job.views.filter(v=>v.role==="holdout").length;el("credit").textContent=job.credit;
+const roles={reference:"主照片",fit:"用于建模",holdout:"只作验收"};
+job.views.forEach((v,i)=>{const o=document.createElement("option");o.textContent=roles[v.role]+"　"+v.id;o.value=i;menu.appendChild(o)});
+const canvas=el("canvas"),gl=canvas.getContext("webgl2",{antialias:true,alpha:false});
+function scene(){
+ const program=gl.createProgram();
+ function shader(type,src){
+  const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);
+  if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(sh));
+  gl.attachShader(program,sh);
+ }
+ shader(gl.VERTEX_SHADER,`#version 300 es
+ precision highp float;
+ layout(location=0) in vec3 xyz;
+ layout(location=1) in vec4 color;
+ uniform mat3 rotation;
+ uniform vec3 shift;
+ uniform vec4 lens;
+ uniform float radius;
+ out vec3 rgb;
+ void main(){
+   vec3 p=rotation*xyz+shift;
+   vec2 xy=vec2(lens.x*p.x,-lens.y*p.y)+lens.zw*p.z;
+   gl_Position=vec4(xy,p.z*1.00001-.20,p.z);
+   gl_PointSize=clamp(radius*(42./max(p.z,12.)),1.,9.);
+   rgb=color.rgb;
+ }`);
+ shader(gl.FRAGMENT_SHADER,`#version 300 es
+ precision highp float; in vec3 rgb; out vec4 pixel;
+ void main(){if(distance(gl_PointCoord,vec2(.5))>.50) discard; pixel=vec4(rgb,1.);}`);
+ gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(program));
+ gl.useProgram(program);gl.enable(gl.DEPTH_TEST);gl.clearColor(.035,.065,.084,1);
+ const data=atob(el("points").textContent),bytes=new Uint8Array(data.length);
+ for(let i=0;i<bytes.length;i++)bytes[i]=data.charCodeAt(i);
+ if(bytes.length!==job.points*16)throw new Error("点数与记录不符");
+ const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,bytes,gl.STATIC_DRAW);
+ gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0);
+ gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.UNSIGNED_BYTE,true,16,12);
+ const uniform=k=>gl.getUniformLocation(program,k);
+ const dot=(a,b)=>a.reduce((n,x,i)=>n+x*b[i],0);
+ let yaw=0,pitch=.6,dist=55,fixed=true,pointer=null;
+ function draw(){
+  const v=job.views[menu.selectedIndex],cam=v.calibration,[w,h]=v.size,[fx,fy,cx,cy]=cam.intrinsics;
+  const c=Math.cos(yaw),s=Math.sin(yaw),e=Math.cos(pitch),t=Math.sin(pitch);
+  const R=fixed?cam.rotation:[[c,0,-s],[s*t,-e,c*t],[-s*e,-t,-c*e]];
+  const translation=fixed?cam.translation:[0,0,dist];
+  gl.viewport(0,0,canvas.width,canvas.height);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix3fv(uniform("rotation"),false,[0,1,2].flatMap(i=>R.map(row=>row[i])));
+  gl.uniform3fv(uniform("shift"),translation);
+  gl.uniform4fv(uniform("lens"),[2*fx/w,2*fy/h,2*cx/w-1,1-2*cy/h]);
+  gl.uniform1f(uniform("radius"),Number(el("size").value)*canvas.width/w);
+  gl.drawArrays(gl.POINTS,0,job.points);
+  el("view").textContent=fixed?roles[v.role]+" · "+v.id:"自由观察";
+ }
+ function select(i){
+  menu.selectedIndex=(i+job.views.length)%job.views.length;
+  const v=job.views[menu.selectedIndex],r=v.calibration.rotation,T=v.calibration.translation;
+  const eye=[0,1,2].map(i=>-dot(r.map(row=>row[i]),T));
+  dist=Math.max(2,Math.hypot(...eye));pitch=Math.asin(eye[1]/dist);yaw=Math.atan2(eye[0],eye[2]);
+  el("box").style.aspectRatio=v.size.join(" / ");canvas.width=1440;canvas.height=Math.round(1440*v.size[1]/v.size[0]);
+  const a=v.coverage;el("hits").textContent=(100*a.fraction).toFixed(1)+"%";
+  el("scale").textContent="按 "+a.width+" × "+a.height+" 计算，每个落点命中一个像素，重复只计一次。此比例反映采样密度，不代表还原精度。";
+  fixed=true;draw();
+ }
+ el("prev").onclick=()=>select(menu.selectedIndex-1);el("next").onclick=()=>select(menu.selectedIndex+1);
+ menu.onchange=el("reset").onclick=()=>select(menu.selectedIndex);el("size").oninput=draw;
+ canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);pointer=[e.clientX,e.clientY]};
+ canvas.onpointerup=canvas.onpointercancel=()=>{pointer=null};
+ canvas.onpointermove=e=>{if(!pointer)return;fixed=false;yaw-=(e.clientX-pointer[0])*.007;
+  pitch=Math.max(.04,Math.min(1.53,pitch+(e.clientY-pointer[1])*.006));pointer=[e.clientX,e.clientY];draw()};
+ canvas.addEventListener("wheel",e=>{e.preventDefault();fixed=false;dist=Math.max(4,Math.min(600,dist*Math.exp(e.deltaY*.001)));draw()},{passive:false});
+ select(0);
+}
+if(gl){try{scene()}catch(e){el("view").textContent="无法打开点云 "+e.message}}else el("view").textContent="浏览器未提供 WebGL 2，可用 Blender 导入 PLY。";
+</script></body></html>
