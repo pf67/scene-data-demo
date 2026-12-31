@@ -1,5 +1,7 @@
 # 从单张或多张航拍照片重建可环绕的街区
 
+多视角材质、遮挡补测、排屋侧翼和独立复现见 [V9.6 实拍复核与交付](PHOTO3D_V9.md)。[图文报告](../output/pdf/Photo3D-V9.6-Review-compact.pdf)可直接查看同机位对比，无需下载工程或原片。
+
 先读[建模方法](../skills/photo-to-realistic-3d/references/method.md)和[验收与返工](../skills/photo-to-realistic-3d/references/acceptance.md)。前期过程见 [V8 立面识别和几何测量](PHOTO3D_V8.md)、[V7 工具链与验证记录](PHOTO3D_V7.md) 和 [V6 独立复现记录](PHOTO3D_REPRODUCTION.md)。
 
 [建模技能](../skills/photo-to-realistic-3d/SKILL.md)和[命令行工具](../skills/photo-to-realistic-3d/scripts/photo3d.py)可以直接从本仓库使用，也可以交给另一个有执行能力的模型。适用于低层建筑群、排屋与村庄。主要产物是带材质的 GLB、打包贴图的 Blender 工程和原始验收帧。单图看不见的侧面、背面与被遮挡地面会根据几何和同类构造补全。
