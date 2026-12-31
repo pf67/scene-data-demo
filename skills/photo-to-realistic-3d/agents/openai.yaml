@@ -1,0 +1,4 @@
+interface:
+  display_name: "航拍街区三维重建与环绕验收"
+  short_description: "从多角度航拍重建街区，补测材质和遮挡处，核对错层侧翼、门窗和 360° 视角并自动返工"
+  default_prompt: "使用 $photo-to-realistic-3d 从照片重建可环绕的街区，核对屋顶和门窗，检查侧背面并标明哪些区域由资料支持、哪些属于推断。"
